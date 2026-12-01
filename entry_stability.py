@@ -37,19 +37,36 @@ def measure(samples, start, end, now, target):
                 seconds=(last-first).total_seconds(), observed_at=last.isoformat())
 
 
-def allows(prediction, direction, now):
+def blocking_reason(prediction, direction, now):
+    """Return the exact failing check, or None when entry is allowed."""
     config = (prediction.get('order_settings') or {}).get('entry_stability') or {}
     if not config.get('enabled'):
-        return True
+        return None
     value = prediction.get('entry_stability') or {}
+    if direction not in DIRECTIONS:
+        return 'buy direction is unavailable.'
+    if not finite(prediction.get('target')) or value.get('target') != prediction['target']:
+        return 'stability target does not match the current round target.'
+    if not finite(prediction.get('brti_price')):
+        return 'fresh BRTI price is unavailable.'
     try:
         age = (now-datetime.fromisoformat(value['observed_at'])).total_seconds()
-        gap = prediction['brti_price']-prediction['target']
-        return (direction in DIRECTIONS and value.get('direction') == direction
-                and value.get('target') == prediction['target']
-                and finite(prediction['brti_price']) and finite(prediction['target'])
-                and gap*(1 if direction == DIRECTIONS[0] else -1) > 0
-                and 0 <= age <= MAX_GAP_SECONDS and finite(value.get('seconds'))
-                and value['seconds'] >= config.get('seconds', 60))
     except (KeyError, ValueError, TypeError):
-        return False
+        return 'no fresh uninterrupted BTC stability observations are available.'
+    if not 0 <= age <= MAX_GAP_SECONDS:
+        return f'BTC stability quote age is {age:.1f}s; maximum is {MAX_GAP_SECONDS}s.'
+    gap = prediction['brti_price']-prediction['target']
+    if gap*(1 if direction == DIRECTIONS[0] else -1) <= 0:
+        return f'current BRTI price is not on the {direction} side of the target.'
+    if value.get('direction') != direction:
+        return f"observed stability is {value.get('direction') or 'unavailable'}; buy requires {direction}."
+    seconds = value.get('seconds')
+    required = config.get('seconds', 60)
+    if not finite(seconds) or seconds < required:
+        observed = f'{seconds:.1f}s' if finite(seconds) else 'unavailable'
+        return f'BTC stability on {direction} is {observed}; requires {required:g}s.'
+    return None
+
+
+def allows(prediction, direction, now):
+    return blocking_reason(prediction, direction, now) is None

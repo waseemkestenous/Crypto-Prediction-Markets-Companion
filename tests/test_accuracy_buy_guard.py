@@ -93,7 +93,8 @@ class AccuracyBuyGuardTests(TestCase):
         self.assertTrue(rh.buy_accuracy_guard_allows({'order_settings': self.settings(False)}))
 
     def test_last_buy_record_check_does_not_block_close_updates(self):
-        with patch.object(app, 'current_buy_accuracy_guard', return_value={'allowed': False}) as guard, \
+        with patch.object(app, 'ORDER_SETTINGS', dict(order_settings.DEFAULTS)), \
+             patch.object(app, 'current_buy_accuracy_guard', return_value={'allowed': False}) as guard, \
              patch.object(round_history, 'get', return_value=None) as get:
             self.assertFalse(app._record_robinhood_purchase('BTC', self.now, self.now, {'status': 'attempted'}))
             get.assert_not_called()

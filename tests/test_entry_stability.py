@@ -34,6 +34,20 @@ class EntryStabilityTests(unittest.TestCase):
         p['order_settings']['entry_stability']['enabled']=False
         self.assertTrue(guard.allows(p,'UP / ABOVE',self.now))
 
+    def test_long_timer_reports_actual_blocker(self):
+        p=self.prediction(self.points(range(0,91,5)))
+        p['entry_stability']['seconds']=220
+        p['order_settings']['entry_stability']['seconds']=15
+        self.assertIsNone(guard.blocking_reason(p,'UP / ABOVE',self.now))
+        self.assertIn('quote age',guard.blocking_reason(p,'UP / ABOVE',self.now+timedelta(seconds=11)))
+        p['brti_price']=None
+        self.assertIn('BRTI price is unavailable',guard.blocking_reason(p,'UP / ABOVE',self.now))
+        p['brti_price']=99
+        self.assertIn('not on the',guard.blocking_reason(p,'UP / ABOVE',self.now))
+        p['brti_price']=101
+        p['entry_stability']['direction']='DOWN / BELOW'
+        self.assertIn('observed stability is DOWN',guard.blocking_reason(p,'UP / ABOVE',self.now))
+
     def test_touch_cross_and_gaps_reset(self):
         points=self.points(range(0,91,5))
         for price in (100,99):
@@ -63,6 +77,9 @@ class EntryStabilityTests(unittest.TestCase):
             self.assertFalse(rh.buy_prediction_matches(current,p))
             rule={'min_distance_dollars':None,'_allow_missing_brti':True}
             self.assertFalse(rh.buy_prediction_matches(current,p,rule))
+            for snapshot in (current,p):
+                snapshot['force_buy_request']='request'
+                snapshot['order_settings']['force_buy']=dict(order_settings.FORCE_BUY_DEFAULTS,enabled=True)
             self.assertTrue(rh.buy_prediction_matches(current,p,rule,force_buy=True))
 
     def test_primary_and_fallback_block_before_browser_interaction(self):

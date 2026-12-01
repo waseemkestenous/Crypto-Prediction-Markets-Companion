@@ -12,13 +12,30 @@ import robinhood_target as rh
 class SettingsTests(unittest.TestCase):
     def test_trend_changes_validate_and_persist(self):
         self.assertEqual(settings.validate(settings.DEFAULTS)['contract_trend_changes'],10)
-        for value in (0,-1,1.5,True,None,float('nan')):
+        for value in (-1,1.5,True,None,float('nan')):
             with self.assertRaises(ValueError):
                 settings.validate(dict(settings.DEFAULTS,contract_trend_changes=value))
         with tempfile.TemporaryDirectory() as folder,patch.object(settings,'PATH',Path(folder)/'settings.json'),patch.dict(app.ORDER_SETTINGS):
             response=app.app.test_client().post('/api/order-settings',json=dict(settings.DEFAULTS,contract_trend_changes=5))
             self.assertEqual(response.status_code,200)
             self.assertEqual(settings.load()['contract_trend_changes'],5)
+
+    def test_zero_changes_persists_and_disables_trend_checks(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(settings, 'PATH', Path(folder)/'settings.json'), patch.dict(app.ORDER_SETTINGS):
+            payload = dict(settings.DEFAULTS, contract_trend_changes=0,
+                           fallbacks=[dict(settings.FALLBACK_DEFAULTS, contract_trend_changes=0)])
+            response = app.app.test_client().post('/api/order-settings', json=payload)
+            self.assertEqual(response.status_code, 200)
+            saved = settings.load()
+            self.assertEqual(saved['contract_trend_changes'], 0)
+            self.assertEqual(saved['fallbacks'][0]['contract_trend_changes'], 0)
+        prediction = {'order_settings': saved}
+        page = Mock()
+        for direction in ('UP / ABOVE', 'DOWN / BELOW'):
+            self.assertTrue(rh.contract_price_rising(prediction, direction, None, None))
+            self.assertTrue(rh.verify_contract_price_trend(page, prediction, direction, 'BTC', None, None, Mock()))
+        self.assertEqual(page.mock_calls, [])
+        self.assertFalse(rh.contract_price_rising(prediction, 'UNKNOWN', None, None))
 
     def test_time_in_force_validates_and_persists(self):
         self.assertEqual(settings.validate(settings.DEFAULTS)['time_in_force'], 'ioc')
@@ -28,6 +45,13 @@ class SettingsTests(unittest.TestCase):
             response=app.app.test_client().post('/api/order-settings',json=dict(settings.DEFAULTS,time_in_force='good_till_date'))
             self.assertEqual(response.status_code,200)
             self.assertEqual(settings.load()['time_in_force'],'good_till_date')
+    def test_off_agreement_persists_and_is_available_in_form(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(settings, 'PATH', Path(folder)/'settings.json'), patch.dict(app.ORDER_SETTINGS):
+            response = app.app.test_client().post('/api/order-settings', json=dict(settings.DEFAULTS, agreement_basis='off'))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(settings.load()['agreement_basis'], 'off')
+            self.assertIn('<option value="off">Off</option>', app.app.test_client().get('/').get_data(as_text=True))
+
     def test_invalid_prices_and_quantities(self):
         for price, quantity in ((0,1),(101,1),(float('nan'),1),(60,0),(60,1.5),(True,1),(60,True)):
             with self.subTest(price=price,quantity=quantity), self.assertRaises(ValueError):
@@ -62,7 +86,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.load()['required_models'], ['Pattern', 'Trend'])
             self.assertEqual(settings.load()['agreement_basis'], 'live')
 
-    def form(self,price,threshold,quantity,record=None,minimum=0,prices=None,trend=None,observed_quotes=None):
+    def form(self,price,threshold,quantity,record=None,minimum=0,prices=None,trend=None,observed_quotes=None,button_count=1,button_visible=True):
         prediction={'direction':'UP / ABOVE','target':83000,'model_directions':dict.fromkeys(
             ('Final prediction','Pattern','Recent','Bootstrap','Trend'),'UP / ABOVE'),
             'order_settings':{'min_price_cents':minimum,'max_price_cents':threshold,'contracts':quantity},
@@ -83,6 +107,8 @@ class SettingsTests(unittest.TestCase):
         done.is_visible.return_value = True
         other_button = Mock()
         other_button.all.return_value = []
+        other_button.count.return_value = button_count
+        other_button.is_visible.return_value = button_visible
         page.locator.return_value.inner_text.return_value = f'Filled quantity {quantity} of {quantity}'
         qty.or_.return_value=qty
         qty.count.return_value=1
@@ -94,6 +120,12 @@ class SettingsTests(unittest.TestCase):
         if result:
             tif.assert_called_once()
         return result,qty,limit
+
+    def test_missing_or_hidden_buy_button_never_waits_or_fills(self):
+        for count, visible in ((0, True), (2, True), (1, False)):
+            result, qty, _ = self.form(30, 60, 1, button_count=count, button_visible=visible)
+            self.assertFalse(result)
+            qty.fill.assert_not_called()
 
     def test_form_uses_configurable_threshold_and_quantity_with_mock_controls(self):
         result,qty,limit=self.form(74,75,3)

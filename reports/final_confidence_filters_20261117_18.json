@@ -1,0 +1,184 @@
+{
+  "scope": "Nov17 and Nov18 existing analysis snapshots, real filled settled trades, same entries and prices. Final/Live agreement and >=3 of4 frozen models applied first. Final confidence=max(p_up,1-p_up). Estimated trade_pnl fees where actual missing. No alternative-entry simulation.",
+  "days": {
+    "17": {
+      "baseline": {
+        "n": 18,
+        "wins": 13,
+        "losses": 5,
+        "success_pct": 72.22,
+        "pnl": 4.5822
+      },
+      "missing_confidence": 0,
+      "thresholds": {
+        "0.55": {
+          "kept": {
+            "n": 8,
+            "wins": 6,
+            "losses": 2,
+            "success_pct": 75.0,
+            "pnl": 2.3896
+          },
+          "excluded": {
+            "n": 10,
+            "wins": 7,
+            "losses": 3,
+            "success_pct": 70.0,
+            "pnl": 2.1926
+          }
+        },
+        "0.6": {
+          "kept": {
+            "n": 2,
+            "wins": 2,
+            "losses": 0,
+            "success_pct": 100.0,
+            "pnl": 1.6824
+          },
+          "excluded": {
+            "n": 16,
+            "wins": 11,
+            "losses": 5,
+            "success_pct": 68.75,
+            "pnl": 2.8998
+          }
+        },
+        "0.65": {
+          "kept": {
+            "n": 1,
+            "wins": 1,
+            "losses": 0,
+            "success_pct": 100.0,
+            "pnl": 0.8612
+          },
+          "excluded": {
+            "n": 17,
+            "wins": 12,
+            "losses": 5,
+            "success_pct": 70.59,
+            "pnl": 3.721
+          }
+        }
+      }
+    },
+    "18": {
+      "baseline": {
+        "n": 25,
+        "wins": 18,
+        "losses": 7,
+        "success_pct": 72.0,
+        "pnl": 7.005
+      },
+      "missing_confidence": 0,
+      "thresholds": {
+        "0.55": {
+          "kept": {
+            "n": 16,
+            "wins": 10,
+            "losses": 6,
+            "success_pct": 62.5,
+            "pnl": 0.0288
+          },
+          "excluded": {
+            "n": 9,
+            "wins": 8,
+            "losses": 1,
+            "success_pct": 88.89,
+            "pnl": 6.9762
+          }
+        },
+        "0.6": {
+          "kept": {
+            "n": 9,
+            "wins": 6,
+            "losses": 3,
+            "success_pct": 66.67,
+            "pnl": 1.0362
+          },
+          "excluded": {
+            "n": 16,
+            "wins": 12,
+            "losses": 4,
+            "success_pct": 75.0,
+            "pnl": 5.9688
+          }
+        },
+        "0.65": {
+          "kept": {
+            "n": 3,
+            "wins": 2,
+            "losses": 1,
+            "success_pct": 66.67,
+            "pnl": 0.3654
+          },
+          "excluded": {
+            "n": 22,
+            "wins": 16,
+            "losses": 6,
+            "success_pct": 72.73,
+            "pnl": 6.6396
+          }
+        }
+      }
+    }
+  },
+  "combined": {
+    "baseline": {
+      "n": 43,
+      "wins": 31,
+      "losses": 12,
+      "success_pct": 72.09,
+      "pnl": 11.5872
+    },
+    "thresholds": {
+      "0.55": {
+        "kept": {
+          "n": 24,
+          "wins": 16,
+          "losses": 8,
+          "success_pct": 66.67,
+          "pnl": 2.4184
+        },
+        "excluded": {
+          "n": 19,
+          "wins": 15,
+          "losses": 4,
+          "success_pct": 78.95,
+          "pnl": 9.1688
+        }
+      },
+      "0.6": {
+        "kept": {
+          "n": 11,
+          "wins": 8,
+          "losses": 3,
+          "success_pct": 72.73,
+          "pnl": 2.7186
+        },
+        "excluded": {
+          "n": 32,
+          "wins": 23,
+          "losses": 9,
+          "success_pct": 71.88,
+          "pnl": 8.8686
+        }
+      },
+      "0.65": {
+        "kept": {
+          "n": 4,
+          "wins": 3,
+          "losses": 1,
+          "success_pct": 75.0,
+          "pnl": 1.2266
+        },
+        "excluded": {
+          "n": 39,
+          "wins": 28,
+          "losses": 11,
+          "success_pct": 71.79,
+          "pnl": 10.3606
+        }
+      }
+    }
+  }
+}

@@ -616,6 +616,22 @@ The installed user service is BTCTargetPulse.service. Its source is deploy/BTCTa
 paths in that file target /home/waseem/repo/trading/predict/cpmc1.
 It uses .venv/bin/python and runs Chrome headless with the existing Robinhood
 profile. The dashboard remains on port 8000. Do not also run app.py manually.
+A fallback can override Buy Time in force independently of the shared setting.
+For a Live fallback, "Queue GTD limit at window start" submits within its entry
+window without waiting for the market to enter the price range. Other entry
+conditions still apply. The limit is the largest whole-cent price strictly below
+Max Price, provided it is above Min Price. A buy limit may execute at that price
+or lower; Min Price is not a guaranteed execution floor. Submitted GTD buys stay
+pending until a confirmed fill or round-end reconciliation and are not cleared
+by the 30-second unconfirmed-attempt timeout. Virtual mode still waits for a
+qualifying displayed quote before recording a simulated fill.
+
+When Robinhood requires sign-in, the headless browser closes and reopens visibly
+with the same profile. Complete sign-in and any verification in that window.
+Once the signed-in Account menu appears, the browser saves the session and
+returns to headless mode, rechecking the current event and pending order state.
+Trading is paused throughout sign-in. If no desktop session is available yet,
+the service stays running and waits to show the login window after desktop login.
 
 This single service starts the dashboard, live price source, history refresh,
 prediction/learning workers, and Robinhood target/order browser together.
@@ -764,7 +780,11 @@ The normal expired-event banner remains the preferred navigation path.
 
 SHARED BUY CONSENSUS CONDITIONS
 Trade Conditions now includes Require Final + fresh Live agreement and Models
-agreeing >= (0/off to 4). They apply to Primary, every fallback and Force Buy.
+agreeing >= (0/off to 4). They apply to Primary and every fallback.
+Force Buy uses only its own minute window, price range, quantity, optional BRTI
+distance and time in force. It selects the fresh Live side, bypassing consensus,
+accuracy/choppiness, stability, minimum strength and price-trend entry filters.
+Explicit test mode, target/round verification and pending-order protection remain.
 When enabled, the purchased side must match both Final and the fresh Live snapshot;
 at least the configured count of Pattern/Recent/Bootstrap/Trend must support it.
 All four model directions must be available when a count is required. Existing
@@ -772,3 +792,21 @@ selected-model filters, prices, time windows and other guards still apply.
 Consensus is checked before preparation, at submission rechecks and by the backend
 when recording a new attempt. Fill and close processing are unaffected. Both
 settings are saved with each purchase; old open pages cannot silently erase them.
+
+POST-BUY CROSSING PROFIT EXIT
+Optional Trade Conditions exit, disabled by default. Choose BTC crossings of the
+round target or Yes crossings of 50 cents, a crossing count (default 3), minimum
+net profit per contract (default 10 cents), and IOC/GTD. Counts source observations
+after the current purchase filled; an immediately preceding observation provides
+the baseline. Touches do not count, and gaps over 30 seconds never imply crossings.
+Counts are distinct from the historical Score, which uses 15-second samples.
+Each purchase starts a new count. Once the threshold is reached, the exit waits
+for the held-side executable bid to yield at least the requested net profit after
+estimated buy/sell fees. Applies to Primary, Fallback and Force Buy, including
+virtual entries. Existing close/stop conditions can still exit first. Settings
+apply to the current holding too; enabling reconstructs crossings since its fill.
+The current count/armed state appears beside the controls. Submission rechecks
+the count, profit, side, target and quantity; the close receipt still must confirm
+fills. This submits a limit close request; execution is not guaranteed. Missing
+source history cannot establish unseen crossings. The close record captures the
+trigger/count and conditions. Open old pages preserve the option when saving.

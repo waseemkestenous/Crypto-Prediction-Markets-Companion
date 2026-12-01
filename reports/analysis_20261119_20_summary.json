@@ -1,0 +1,48 @@
+{
+  "timezone": "America/Chicago",
+  "note": "Nov20 partial through available completed trades at18:45;17:45 purchase unresolved. Modeled PnL with estimated fees. Retrospective strict filter retains original entries, no alternate entry simulation.",
+  "days": {
+    "19": {
+      "actual": {
+        "trades": 13,
+        "wins": 9,
+        "losses": 4,
+        "win_pct": 69.23,
+        "pnl": 3.239
+      },
+      "strict_3_of_4": {
+        "trades": 13,
+        "wins": 9,
+        "losses": 4,
+        "win_pct": 69.23,
+        "pnl": 3.239
+      },
+      "pending": [],
+      "journal_rows": 96,
+      "evaluable_predictions": 87,
+      "final_hits": 47
+    },
+    "20": {
+      "actual": {
+        "trades": 21,
+        "wins": 12,
+        "losses": 9,
+        "win_pct": 57.14,
+        "pnl": -8.837
+      },
+      "strict_3_of_4": {
+        "trades": 19,
+        "wins": 11,
+        "losses": 8,
+        "win_pct": 57.89,
+        "pnl": -6.893
+      },
+      "pending": [
+        "2026-11-20T17:45:00-06:00"
+      ],
+      "journal_rows": 74,
+      "evaluable_predictions": 72,
+      "final_hits": 37
+    }
+  }
+}

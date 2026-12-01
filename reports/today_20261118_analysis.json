@@ -1,8 +1,8 @@
 {
   "day": "2026-11-18",
   "timezone": "America/Chicago",
-  "rounds": 82,
-  "settled": 81,
+  "rounds": 85,
+  "settled": 84,
   "trades": [
     {
       "round": "2026-11-18T00:00:00-06:00",
@@ -1403,9 +1403,37 @@
       "stable_seconds": 131.890505,
       "reversals": null,
       "settlement_gap": 51.94000000000233
+    },
+    {
+      "round": "2026-11-18T20:15:00-06:00",
+      "time": "20:17:23",
+      "win": true,
+      "pnl": 0.8718,
+      "test": false,
+      "direction": "DOWN / BELOW",
+      "frozen": "DOWN / BELOW",
+      "actual": "DOWN / BELOW",
+      "price": 69.0,
+      "minute": 2.386214416666667,
+      "gap": -50.64999999999418,
+      "abs_gap": 50.64999999999418,
+      "aligned": true,
+      "confidence": 0.6092659046032737,
+      "agreement": 2,
+      "models_total": 4,
+      "live_agrees": true,
+      "frozen_agrees": true,
+      "rule": "fallback",
+      "fallback": 8,
+      "range60": 48.5,
+      "norm_gap": 1.0443298969070964,
+      "crossings120": 0,
+      "stable_seconds": 143.172865,
+      "reversals": 21,
+      "settlement_gap": -138.89999999999418
     }
   ],
   "pending": [
-    "2026-11-18T20:15:00-06:00"
+    "2026-11-18T21:00:00-06:00"
   ]
 }

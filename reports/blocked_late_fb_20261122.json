@@ -1,0 +1,317 @@
+{
+  "date": "2026-11-22",
+  "rule": {
+    "enabled": true,
+    "minute_from": 13.0,
+    "minute_to": 15.0,
+    "min_distance_dollars": null,
+    "min_price_cents": 65.0,
+    "max_price_cents": 75.0,
+    "contracts": 5,
+    "required_models": [],
+    "contract_trend_changes": 1,
+    "min_live_strength": "WEAK",
+    "entry_mode": "live",
+    "close_conditions": {
+      "enabled": false,
+      "profit_per_ct_cents": 20.0,
+      "ct_price_above_cents": 90.0,
+      "minute_from": 10.0,
+      "minute_to": 15.0,
+      "max_brti_delta_dollars": null,
+      "time_in_force": "good_till_date"
+    },
+    "stop_loss": {
+      "minute_from": 10.0,
+      "minute_to": 15.0,
+      "enabled": false,
+      "drop_cents": 40.0,
+      "max_price_cents": 40.0,
+      "max_brti_delta_dollars": null,
+      "time_in_force": "good_till_date"
+    }
+  },
+  "blocked_rounds": 17,
+  "matched": 1,
+  "rows": [
+    {
+      "round": "00:15",
+      "matched": true,
+      "first_match": {
+        "time": "2026-11-22T00:28:26.073446-06:00",
+        "minute": 13.435,
+        "side": "DOWN / BELOW",
+        "price": 66.0,
+        "confidence": 0.9181629631070909
+      },
+      "stats": {
+        "late_quotes": 61,
+        "fresh_live": 61,
+        "price_ok": 1,
+        "strength_ok": 1,
+        "trend_ok": 1
+      },
+      "range_live_side": [
+        60.0,
+        100.9
+      ]
+    },
+    {
+      "round": "00:30",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 39,
+        "fresh_live": 39,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        98.1,
+        99.9
+      ]
+    },
+    {
+      "round": "01:45",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 34,
+        "fresh_live": 34,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        97.3,
+        99.9
+      ]
+    },
+    {
+      "round": "02:15",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 15,
+        "fresh_live": 15,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        99.7,
+        99.9
+      ]
+    },
+    {
+      "round": "02:30",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 21,
+        "fresh_live": 21,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        98.4,
+        99.9
+      ]
+    },
+    {
+      "round": "03:00",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 50,
+        "fresh_live": 50,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        91.7,
+        100.9
+      ]
+    },
+    {
+      "round": "03:15",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 7,
+        "fresh_live": 7,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        99.8,
+        99.9
+      ]
+    },
+    {
+      "round": "03:30",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 7,
+        "fresh_live": 7,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        99.9,
+        99.9
+      ]
+    },
+    {
+      "round": "03:45",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 8,
+        "fresh_live": 8,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        99.9,
+        99.9
+      ]
+    },
+    {
+      "round": "05:15",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 19,
+        "fresh_live": 19,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        75.0,
+        99.9
+      ]
+    },
+    {
+      "round": "06:00",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 15,
+        "fresh_live": 15,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        98.4,
+        99.9
+      ]
+    },
+    {
+      "round": "07:00",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 16,
+        "fresh_live": 16,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        98.5,
+        100.9
+      ]
+    },
+    {
+      "round": "07:15",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 38,
+        "fresh_live": 38,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        93.9,
+        100.9
+      ]
+    },
+    {
+      "round": "07:45",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 22,
+        "fresh_live": 22,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        11.0,
+        100.9
+      ]
+    },
+    {
+      "round": "08:15",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 15,
+        "fresh_live": 15,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        99.0,
+        100.9
+      ]
+    },
+    {
+      "round": "08:45",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 18,
+        "fresh_live": 18,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        97.2,
+        99.9
+      ]
+    },
+    {
+      "round": "09:00",
+      "matched": false,
+      "first_match": null,
+      "stats": {
+        "late_quotes": 21,
+        "fresh_live": 21,
+        "price_ok": 0,
+        "strength_ok": 0,
+        "trend_ok": 0
+      },
+      "range_live_side": [
+        92.2,
+        100.9
+      ]
+    }
+  ],
+  "method": "Current late-FB conditions applied to saved quotes, latest prior Live <=10s, strict price bounds, strength gate, last distinct contract price change upward. Does not verify historic browser form, official-target availability, balance or fills."
+}

@@ -28,7 +28,7 @@ class IocCleanupTests(unittest.TestCase):
         self.page.locator.return_value.inner_text.return_value='Order canceled\nYes · $83,000 or above\nFilled quantity 0 of 2'
         self.report=Mock()
 
-    def save(self,seconds=10,**fields):
+    def save(self,seconds=5,**fields):
         purchase=dict(status='submitted',target=83000,direction='UP / ABOVE',contracts=2,
                       conditions={'time_in_force':'ioc'},
                       attempted_at=(self.now-timedelta(seconds=seconds+1)).isoformat(),
@@ -45,7 +45,7 @@ class IocCleanupTests(unittest.TestCase):
         return rh.clear_cancelled_ioc(self.page,'BTC',self.start,self.end,self.prediction,
                                       app.record_robinhood_purchase,self.report)
 
-    def test_cancelled_zero_fill_is_removed_after_ten_seconds_and_archived(self):
+    def test_cancelled_zero_fill_is_removed_after_five_seconds_and_archived(self):
         self.save()
         self.assertTrue(self.run_cleanup())
         row=journal.get('BTC',self.start.isoformat())
@@ -63,7 +63,7 @@ class IocCleanupTests(unittest.TestCase):
         self.assertTrue(self.run_cleanup())
 
     def test_uncertain_partial_filled_gtd_and_test_orders_stay_blocked(self):
-        for changes in ({'seconds':9},{'status':'filled'},{'conditions':{'time_in_force':'good_till_date'}},{'test_mode':True}):
+        for changes in ({'seconds':4},{'status':'filled'},{'conditions':{'time_in_force':'good_till_date'}},{'test_mode':True}):
             with self.subTest(changes=changes):
                 self.save(**changes)
                 self.assertFalse(self.run_cleanup())

@@ -93,12 +93,45 @@ class AgreementTests(unittest.TestCase):
             p['live_direction'] = None
             self.assertIsNone(rh.purchase_direction(p))
 
+    def test_off_uses_only_unique_price_range_side(self):
+        p = {'order_settings': dict(rh.order_settings.DEFAULTS, agreement_basis='off',
+             min_price_cents=20, max_price_cents=70, entry_stability={'enabled': False, 'seconds': 15},
+             require_final_live_agreement=True, min_model_agreement=4), 'target': 83000}
+        for yes, no, expected in ((30, 75, 'UP / ABOVE'), (75, 30, 'DOWN / BELOW'),
+                                  (30, 60, None), (75, 80, None), (20, 70, None),
+                                  (float('nan'), None, None)):
+            p['contract_prices'] = {'yes_cents': yes, 'no_cents': no}
+            self.assertEqual(rh.purchase_direction(p), expected)
+        p['contract_prices'] = {'yes_cents': 30, 'no_cents': 75}
+        changed = dict(p, direction='UNKNOWN', live_direction='DOWN / BELOW',
+                       model_directions={}, live_snapshot=None)
+        self.assertTrue(rh.entry_consensus_allows(changed, 'UP / ABOVE'))
+        self.assertTrue(rh.live_strength_matches(changed))
+        self.assertTrue(rh.buy_prediction_matches(changed, p))
+        for prices in ({'yes_cents': 30, 'no_cents': 60}, {'yes_cents': 75, 'no_cents': 30}):
+            self.assertFalse(rh.buy_prediction_matches(dict(changed, contract_prices=prices), p))
+
+    def test_off_can_prepare_without_any_prediction_or_live_snapshot(self):
+        now = datetime.now().astimezone()
+        start, end = now-timedelta(minutes=2), now+timedelta(minutes=13)
+        settings = dict(rh.order_settings.DEFAULTS, agreement_basis='off', primary_enabled=True,
+                        test_mode=True, contract_trend_changes=0, min_price_cents=20, max_price_cents=40,
+                        entry_stability={'enabled': False, 'seconds': 15},
+                        require_final_live_agreement=True, min_model_agreement=4)
+        prediction = {'order_settings': settings, 'target': 83000,
+                      'contract_prices': {'yes_cents': 30, 'no_cents': 75}}
+        record, page = Mock(return_value=True), Mock()
+        self.assertTrue(rh.prepare_contract_form(page, 'BTC', start, end, lambda *args: prediction,
+                                                Mock(), record_purchase=record))
+        self.assertEqual(record.call_args_list[0].args[3]['direction'], 'UP / ABOVE')
+        self.assertEqual(page.mock_calls, [])
+
     def test_stale_live_recommendation_not_exposed(self):
         now=datetime.now().astimezone()
         start=now.replace(second=0,microsecond=0);end=start+timedelta(minutes=15)
         p={'start':start,'end':end,'prediction':'DOWN / BELOW','p_pattern':.7,'p_regime':.7,'p_bootstrap':.8,'p_trend':.6}
         rec={'updated_at':now-timedelta(seconds=app.core.LIVE_RECOMMENDATION_REFRESH_SECONDS*3),'recommendation':'UP / ABOVE'}
-        with patch.object(app.ARGS,'asset','BTC'),patch.object(app,'now_local',return_value=now),patch.object(app,'current_round_key',return_value=(start,end)),patch.dict(app.STATE,{'round_start':start,'target':83000,'prediction':p,'live_recommendation':rec}):
+        with patch.object(app, 'ORDER_SETTINGS', dict(rh.order_settings.DEFAULTS)),patch.object(app.ARGS,'asset','BTC'),patch.object(app,'now_local',return_value=now),patch.object(app,'current_round_key',return_value=(start,end)),patch.dict(app.STATE,{'round_start':start,'target':83000,'prediction':p,'live_recommendation':rec}):
             result=app.robinhood_form_prediction('BTC',start,end)
             self.assertIsNone(result['live_direction'])
             self.assertIsNone(rh.purchase_direction(result))

@@ -1,0 +1,99 @@
+{
+  "method": "Retrospective filter of real filled settled trades: frozen Final and recorded Live agree with purchase direction, at least 3 of 4 frozen component models agree. Existing entry times and fills retained; no simulation of alternate later entries. PnL uses trade_pnl estimated fees where actual fees absent. Dates America/Chicago. Nov17 and Nov18 use previous analysis snapshots.",
+  "days": {
+    "16": {
+      "before": {
+        "trades": 43,
+        "wins": 28,
+        "losses": 15,
+        "win_pct": 65.12,
+        "loss_pct": 34.88,
+        "pnl": 1.8236
+      },
+      "after": {
+        "trades": 12,
+        "wins": 8,
+        "losses": 4,
+        "win_pct": 66.67,
+        "loss_pct": 33.33,
+        "pnl": 0.3096
+      },
+      "excluded": {
+        "trades": 31,
+        "wins": 20,
+        "losses": 11,
+        "win_pct": 64.52,
+        "loss_pct": 35.48,
+        "pnl": 1.514
+      }
+    },
+    "17": {
+      "before": {
+        "trades": 31,
+        "wins": 19,
+        "losses": 12,
+        "win_pct": 61.29,
+        "loss_pct": 38.71,
+        "pnl": -0.591
+      },
+      "after": {
+        "trades": 18,
+        "wins": 13,
+        "losses": 5,
+        "win_pct": 72.22,
+        "loss_pct": 27.78,
+        "pnl": 4.5822
+      },
+      "excluded": {
+        "trades": 13,
+        "wins": 6,
+        "losses": 7,
+        "win_pct": 46.15,
+        "loss_pct": 53.85,
+        "pnl": -5.1732
+      }
+    },
+    "18": {
+      "before": {
+        "trades": 50,
+        "wins": 31,
+        "losses": 19,
+        "win_pct": 62.0,
+        "loss_pct": 38.0,
+        "pnl": -2.22
+      },
+      "after": {
+        "trades": 25,
+        "wins": 18,
+        "losses": 7,
+        "win_pct": 72.0,
+        "loss_pct": 28.0,
+        "pnl": 7.005
+      },
+      "excluded": {
+        "trades": 25,
+        "wins": 13,
+        "losses": 12,
+        "win_pct": 52.0,
+        "loss_pct": 48.0,
+        "pnl": -9.225
+      }
+    }
+  },
+  "pooled_before": {
+    "trades": 124,
+    "wins": 78,
+    "losses": 46,
+    "win_pct": 62.9,
+    "loss_pct": 37.1,
+    "pnl": -0.9874
+  },
+  "pooled_after": {
+    "trades": 55,
+    "wins": 39,
+    "losses": 16,
+    "win_pct": 70.91,
+    "loss_pct": 29.09,
+    "pnl": 11.8968
+  }
+}

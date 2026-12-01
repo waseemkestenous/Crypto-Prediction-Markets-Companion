@@ -36,8 +36,33 @@ def startup_event_url():
     return EVENT_URL
 
 
+class PendingTargetError(ValueError):
+    """A verified event has not published its official numeric target yet."""
+
+
+PENDING_ORDER_MESSAGE = ('Buy waiting: contract prices are available using the estimated target; '
+                         'Robinhood still shows TBD. An official numeric target is required before submitting an order.')
+
+
 def target_is_pending(text):
-    return bool(re.search(r'target\s+price\s*:\s*TBD\b', text, re.I))
+    return bool(re.search(r'(?:target\s+price\s*:\s*|\$)TBD\b', text, re.I))
+
+
+def official_target_in_text(text):
+    values = {float(v.replace(',', '')) for v in re.findall(
+        r'\$([\d,]+(?:\.\d+)?)\s+(?:target price|or above)', normalize_event_text(text), re.I)}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def pending_target_text(text, target):
+    if not target_is_pending(text):
+        return text
+    official = official_target_in_text(text)
+    if official is not None:
+        target = official
+    if not isinstance(target, (int, float)) or isinstance(target, bool) or not math.isfinite(target) or target <= 0:
+        raise ValueError('No valid provisional target is available.')
+    return re.sub(r'\bTBD\b', f'{target:.2f}', text, flags=re.I)
 
 
 def open_current_event(page, stop, report):
@@ -92,9 +117,19 @@ def open_event_from_market_list(page, stop, report, asset, start, end):
             if stop.is_set():
                 return False
             probe.goto(url, wait_until='domcontentloaded', timeout=45000)
-            try:
-                read_event_target(probe, asset, start, end)
-            except ValueError:
+            verified = False
+            for retry in range(4):
+                try:
+                    read_event_target(probe, asset, start, end, provisional_target=1)
+                    verified = True
+                    break
+                except ValueError as exc:
+                    if retry == 3:
+                        report(f'Market-list event not ready or not current: {exc}')
+                    stop.wait(1)
+                    if stop.is_set():
+                        return False
+            if not verified:
                 continue
             page.goto(probe.url, wait_until='domcontentloaded', timeout=45000)
             report('Found the current '+asset+' round from the Robinhood market list; verifying its live quotes...')
@@ -138,7 +173,7 @@ def login_required(text):
                 and re.search(r'\bPassword\b', text, re.I))
 
 
-def read_event_target(page, asset, start, end):
+def read_event_target(page, asset, start, end, provisional_target=None):
     if login_required(page.locator('body').inner_text(timeout=5000)):
         raise ValueError('Robinhood login required: sign in using the app browser profile to resume contract prices.')
     # Robinhood may render the market title as plain text rather than a heading.
@@ -159,14 +194,20 @@ def read_event_target(page, asset, start, end):
             pass
         raise
     title = heading.inner_text(timeout=5000)
-    return parse_event(title, page.locator('body').inner_text(), asset, start, end)
+    text = page.locator('body').inner_text()
+    if provisional_target is not None:
+        text = pending_target_text(text, provisional_target)
+    return parse_event(title, text, asset, start, end)
 
 
 def parse_event(title, text, asset, start, end):
     title = normalize_event_text(title)
     text = normalize_event_text(text)
     if target_is_pending(text):
-        raise ValueError('Robinhood target is still TBD.')
+        official = official_target_in_text(text)
+        if official is None:
+            raise PendingTargetError('Robinhood target is still TBD.')
+        text = pending_target_text(text, official)
     if not re.match(rf'^{re.escape(asset)}\s+15\s*min\b', title, re.I):
         raise ValueError(f'Expected {asset} 15-minute market; visible heading is {title!r}.')
     prices = {float(v.replace(',', '')) for v in re.findall(
@@ -289,12 +330,22 @@ def all_models_agree(prediction):
 
 def purchase_direction(prediction):
     settings = order_settings.validate(prediction.get("order_settings", order_settings.DEFAULTS))
+    valid = ("UP / ABOVE", "DOWN / BELOW")
+    basis = settings["agreement_basis"]
+    if basis == "off":
+        prices = prediction.get('contract_prices') or {}
+        candidates = []
+        for direction, key in zip(valid, ('yes_cents', 'no_cents')):
+            price = prices.get(key)
+            if (isinstance(price, (int, float)) and not isinstance(price, bool)
+                    and math.isfinite(price)
+                    and settings['min_price_cents'] < price < settings['max_price_cents']):
+                candidates.append(direction)
+        return candidates[0] if len(candidates) == 1 else None
     final = prediction.get("direction")
     models = prediction.get("model_directions", {})
-    valid = ("UP / ABOVE", "DOWN / BELOW")
     if final not in valid or models.get("Final prediction") != final:
         return None
-    basis = settings["agreement_basis"]
     if basis == "both" and prediction.get("live_direction") != final:
         return None
     candidates = []
@@ -311,6 +362,8 @@ def purchase_direction(prediction):
 
 def entry_consensus_allows(prediction, direction=None):
     settings = (prediction or {}).get('order_settings') or {}
+    if settings.get('agreement_basis') == 'off':
+        return True
     require = settings.get('require_final_live_agreement', False)
     minimum = settings.get('min_model_agreement', 0)
     if not require and not minimum:
@@ -351,7 +404,7 @@ def prediction_matches(current, expected):
         return False
     def conditions(value):
         result = {k: v for k, v in value.items()
-                  if k not in ('purchase_exists', 'purchase', 'live_snapshot', 'contract_price_history', 'contract_prices', 'buy_accuracy_guard', 'buy_choppiness_guard', 'entry_stability')}
+                  if k not in ('purchase_exists', 'purchase', 'live_snapshot', 'contract_price_history', 'contract_prices', 'buy_accuracy_guard', 'buy_choppiness_guard', 'entry_stability', 'post_buy_chop')}
         live = value.get('live_snapshot')
         # Updates to confidence/timestamps do not change the order's direction.
         # A missing snapshot still invalidates the draft (stale recommendation).
@@ -363,6 +416,10 @@ def prediction_matches(current, expected):
 def live_strength_matches(prediction):
     if not prediction:
         return False
+    if (prediction.get('order_settings') or {}).get('agreement_basis') == 'off':
+        return True
+    if (prediction.get('order_settings') or {}).get('min_live_strength') == 'off':
+        return True
     snapshot = prediction.get('live_snapshot') or {}
     confidence = snapshot.get('confidence')
     if confidence is None and isinstance(snapshot.get('p_up'), (int, float)):
@@ -376,18 +433,20 @@ def live_strength_matches(prediction):
     return minimum in order_settings.LIVE_STRENGTHS and rank >= order_settings.LIVE_STRENGTHS.index(minimum)
 
 
-def effective_test_mode(prediction):
+def effective_test_mode(prediction, *, force_buy=False):
     """Use virtual entries while the enabled accuracy guard pauses real buys."""
     settings = (prediction or {}).get('order_settings') or {}
     guard = (prediction or {}).get('buy_accuracy_guard') or {}
     return (settings.get('test_mode') is True
-            or (settings.get('accuracy_buy_guard', {}).get('enabled') is True
+            or (not force_buy and settings.get('agreement_basis') != 'off' and settings.get('accuracy_buy_guard', {}).get('enabled') is True
                 and guard.get('allowed') is False))
 
 
 def buy_accuracy_guard_allows(prediction):
     if not prediction:
         return False
+    if (prediction.get('order_settings') or {}).get('agreement_basis') == 'off':
+        return True
     if (prediction.get('order_settings') or {}).get('test_mode') is True:
         return True
     enabled = (prediction.get('order_settings') or {}).get('accuracy_buy_guard', {}).get('enabled', False)
@@ -430,7 +489,40 @@ def buy_choppiness_guard_reason(prediction):
             f"exceeds {config.get('max_score', 3):g}.")
 
 
+def force_buy_prediction_matches(current, expected):
+    if not current or not expected or current.get('purchase_exists'):
+        return False
+    settings = current.get('order_settings') or {}
+    previous = expected.get('order_settings') or {}
+    rule = settings.get('force_buy') or {}
+    direction = current.get('live_direction')
+    if (not rule.get('enabled') or not current.get('force_buy_request')
+            or rule != previous.get('force_buy')
+            or current.get('force_buy_request') != expected.get('force_buy_request')
+            or settings.get('allow_multi_buy', True) != previous.get('allow_multi_buy', True)
+            or effective_test_mode(current, force_buy=True) != effective_test_mode(expected, force_buy=True)
+            or current.get('target') != expected.get('target')
+            or not isinstance(current.get('target'), (int, float))
+            or isinstance(current.get('target'), bool) or not math.isfinite(current['target'])
+            or current['target'] <= 0
+            or current.get('purchase_removal_revision') != expected.get('purchase_removal_revision')
+            or direction not in ('UP / ABOVE', 'DOWN / BELOW')
+            or direction != expected.get('live_direction')
+            or (current.get('live_snapshot') or {}).get('direction') != direction):
+        return False
+    threshold = rule.get('min_distance_dollars')
+    if threshold is not None:
+        price = current.get('brti_price')
+        if not isinstance(price, (int, float)) or isinstance(price, bool) or not math.isfinite(price):
+            return False
+        if (price-current['target'])*(1 if direction == 'UP / ABOVE' else -1) <= threshold:
+            return False
+    return True
+
+
 def buy_prediction_matches(current, expected, fallback_rule=None, *, force_buy=False):
+    if force_buy:
+        return force_buy_prediction_matches(current, expected)
     gates = (current or {}).get('order_settings') or {}
     if gates.get('require_final_live_agreement') or gates.get('min_model_agreement'):
         direction = current.get('live_direction') if fallback_rule is not None else purchase_direction(current)
@@ -446,6 +538,9 @@ def buy_prediction_matches(current, expected, fallback_rule=None, *, force_buy=F
         direction = current.get('live_direction') if fallback_rule is not None else purchase_direction(current)
         if not entry_stability.allows(current, direction, datetime.now().astimezone()):
             return False
+    if fallback_rule is not None and fallback_rule.get('entry_mode') == 'price':
+        return (bool(current) and price_fallback_gap_allows(current, fallback_rule, purchase_direction(current))
+                and buy_prediction_matches(current, expected))
     if fallback_rule is not None:
         if not current or current.get('purchase_exists'):
             return False
@@ -465,11 +560,21 @@ def buy_prediction_matches(current, expected, fallback_rule=None, *, force_buy=F
                 return False
         # A moving quote is valid while the fallback distance still qualifies.
         current = dict(current, brti_price=expected.get('brti_price'))
+    if gates.get('agreement_basis') == 'off' and fallback_rule is None:
+        if not current or current.get('purchase_exists'):
+            return False
+        side = purchase_direction(expected)
+        if side is None or purchase_direction(current) != side:
+            return False
+        return (current.get('target') == expected.get('target')
+                and current.get('order_settings') == expected.get('order_settings'))
     return prediction_matches(current, expected) and live_strength_matches(current)
 
 
 def buy_prediction_change_reason(current, expected, *, force_buy=False):
-    if not entry_consensus_allows(current):
+    if force_buy:
+        return 'Force Buy waiting: request, current target, fresh Live direction, configured conditions or pending-order state changed; retrying.'
+    if not force_buy and not entry_consensus_allows(current):
         return entry_consensus_reason()
     if not current:
         return 'Buy waiting: current prediction became unavailable while preparing the form.'
@@ -479,11 +584,12 @@ def buy_prediction_change_reason(current, expected, *, force_buy=False):
         return buy_choppiness_guard_reason(current)
     stability_enabled = not force_buy and (current.get('order_settings') or {}).get('entry_stability', {}).get('enabled')
     direction = purchase_direction(current) if stability_enabled else None
-    if not force_buy and not entry_stability.allows(current, direction, datetime.now().astimezone()):
-        return 'Buy waiting: BTC must remain on the buy side of the target for the configured stability duration, with fresh uninterrupted quotes.'
+    stability_reason = None if force_buy else entry_stability.blocking_reason(current, direction, datetime.now().astimezone())
+    if stability_reason:
+        return 'Buy waiting: ' + stability_reason
     if not live_strength_matches(current):
         return 'Buy waiting: Live recommendation became stale or fell below the minimum strength while preparing the form.'
-    ignored = {'purchase_exists', 'purchase', 'live_snapshot', 'contract_price_history', 'contract_prices', 'buy_accuracy_guard', 'buy_choppiness_guard', 'entry_stability'}
+    ignored = {'purchase_exists', 'purchase', 'live_snapshot', 'contract_price_history', 'contract_prices', 'buy_accuracy_guard', 'buy_choppiness_guard', 'entry_stability', 'post_buy_chop'}
     changed = sorted(key for key in (set(current) | set(expected)) - ignored
                      if current.get(key) != expected.get(key))
     current_live, expected_live = current.get('live_snapshot'), expected.get('live_snapshot')
@@ -498,6 +604,9 @@ def contract_price_rising(prediction, direction, start, end, observed_prices=Non
     """Require a positive fitted price/time slope over the configured number of changes."""
     if not prediction or direction not in ('UP / ABOVE', 'DOWN / BELOW'):
         return False
+    changes = (prediction.get('order_settings') or {}).get('contract_trend_changes', 10)
+    if type(changes) is int and changes == 0:
+        return True
     key = 'yes_cents' if direction == 'UP / ABOVE' else 'no_cents'
     values = []
     previous_time = None
@@ -562,6 +671,9 @@ def review_buy_details(page, prediction, direction, contracts, price, time_in_fo
 def verify_contract_price_trend(page, prediction, direction, asset, start, end, report):
     if not prediction:
         return False
+    changes = (prediction.get('order_settings') or {}).get('contract_trend_changes', 10)
+    if type(changes) is int and changes == 0:
+        return direction in ('UP / ABOVE', 'DOWN / BELOW')
     try:
         if read_event_target(page, asset, start, end) != prediction.get('target'):
             return False
@@ -660,42 +772,76 @@ def select_buy_in_contracts(page):
     return selector
 
 
+def price_fallback_gap_allows(prediction, rule, direction):
+    threshold = rule.get('min_distance_dollars')
+    if threshold is None:
+        return True
+    brti, target = (prediction or {}).get('brti_price'), (prediction or {}).get('target')
+    if (direction not in ('UP / ABOVE', 'DOWN / BELOW')
+            or any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
+                   for v in (brti, target))):
+        return False
+    gap = brti-target if direction == 'UP / ABOVE' else target-brti
+    return gap > threshold
+
+
+def queued_gtd_limit(settings, rule):
+    """Resting buy cap, the largest whole-cent price below the strict maximum."""
+    if not rule or not rule.get('queue_gtd_buy') or settings.get('time_in_force') != 'good_till_date':
+        return None
+    from decimal import Decimal, ROUND_CEILING
+    maximum = Decimal(str(rule['max_price_cents']))
+    limit = maximum.to_integral_value(rounding=ROUND_CEILING) - Decimal(1)
+    return float(limit) if Decimal(str(rule['min_price_cents'])) < limit <= 100 and limit > 0 else None
+
+
+def fallback_prediction(prediction, index):
+    if not prediction:
+        return prediction
+    settings = prediction.get('order_settings') or {}
+    rules = settings.get('fallbacks', [settings.get('fallback', {})])
+    if index >= len(rules):
+        return None
+    rule = rules[index]
+    overrides = {key: rule.get(key, settings.get(key, order_settings.DEFAULTS[key]))
+                 for key in ('contract_trend_changes', 'min_live_strength')}
+    overrides['agreement_basis'] = 'live'
+    if 'time_in_force' in rule:
+        overrides['time_in_force'] = rule['time_in_force']
+    if rule.get('entry_mode') == 'price':
+        overrides.update(agreement_basis='off', required_models=[],
+            min_price_cents=rule['min_price_cents'], max_price_cents=rule['max_price_cents'],
+            contracts=rule['contracts'], purchase_minute_from=rule['minute_from'],
+            purchase_minute_to=rule['minute_to'], contract_trend_changes=0,
+            min_live_strength='off', require_final_live_agreement=False, min_model_agreement=0,
+            entry_stability=dict(settings.get('entry_stability') or {}, enabled=False))
+    return dict(prediction, order_settings=dict(settings, **overrides))
+
+
 def prepare_contract_form(page, asset, start, end, get_prediction, report, record_purchase=None, fallback=False, fallback_index=0, force_buy=False):
     """Submit under the configured conditions and verify the fill receipt."""
     prediction = get_prediction(asset, start, end)
     if not prediction:
         report('Buy waiting: prediction for the current asset and round is not ready.')
         return False
-    if not effective_test_mode(prediction) and not buy_accuracy_guard_allows(prediction):
-        report(buy_accuracy_guard_reason(prediction))
-        return False
-    if not buy_choppiness_guard_allows(prediction):
-        report(buy_choppiness_guard_reason(prediction))
-        return False
     if prediction.get('purchase_exists'):
         report('Buy skipped: this round already has a purchase or recorded attempt.')
         return False
     settings = order_settings.validate(prediction.get("order_settings", order_settings.DEFAULTS))
     if fallback and fallback_index < len(settings['fallbacks']):
-        rule = settings['fallbacks'][fallback_index]
-        overrides = {key: rule[key] for key in ('contract_trend_changes', 'min_live_strength')}
         original_get_prediction = get_prediction
-
         def get_prediction(*args):
-            current = original_get_prediction(*args)
-            if not current:
-                return current
-            current_settings = current.get('order_settings') or {}
-            current_rules = current_settings.get('fallbacks', [current_settings.get('fallback', {})])
-            selected = current_rules[fallback_index] if fallback_index < len(current_rules) else {}
-            effective = {key: selected.get(key, current_settings.get(key, order_settings.DEFAULTS[key]))
-                         for key in overrides}
-            return dict(current, order_settings=dict(current_settings, **effective))
-
+            return fallback_prediction(original_get_prediction(*args), fallback_index)
         prediction = get_prediction(asset, start, end)
         if not prediction:
             return False
-        settings = dict(settings, **overrides)
+        settings = order_settings.validate(prediction['order_settings'])
+    if not force_buy and not effective_test_mode(prediction) and not buy_accuracy_guard_allows(prediction):
+        report(buy_accuracy_guard_reason(prediction))
+        return False
+    if not force_buy and not buy_choppiness_guard_allows(prediction):
+        report(buy_choppiness_guard_reason(prediction))
+        return False
     if not force_buy and not fallback and not settings["primary_enabled"]:
         report("Primary disabled.")
         return False
@@ -721,7 +867,9 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
         settings = dict(settings, min_price_cents=fb['min_price_cents'],max_price_cents=fb['max_price_cents'],
                         contracts=fb['contracts'],purchase_minute_from=fb['minute_from'],purchase_minute_to=fb['minute_to'],
                         required_models=[],agreement_basis='live',time_in_force=fb['time_in_force'],
-                        entry_stability=dict(settings['entry_stability'], enabled=False))
+                        entry_stability=dict(settings['entry_stability'], enabled=False),
+                        require_final_live_agreement=False, min_model_agreement=0,
+                        min_live_strength='EXTREMELY WEAK', contract_trend_changes=0)
     elif fallback:
         rules = settings['fallbacks']
         if fallback_index >= len(rules):
@@ -729,52 +877,74 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
             return False
         fb = rules[fallback_index]
         settings = dict(settings, fallback=fb)
-        brti, target = prediction.get('brti_price'), prediction.get('target')
-        direction = prediction.get('live_direction')
-        if not fb['enabled'] or asset != 'BTC' or not isinstance(brti, (int, float)) or not math.isfinite(brti) or not isinstance(target, (int, float)):
-            report('Buy waiting: fallback needs an enabled BTC rule and fresh BRTI/target data.')
-            return False
-        distance = brti - target
-        if direction not in ('UP / ABOVE', 'DOWN / BELOW'):
-            report('Buy waiting: a fresh Live direction is not available for the fallback rule.')
-            return False
-        directional_distance = distance if direction == 'UP / ABOVE' else -distance
-        if fb['min_distance_dollars'] is not None and directional_distance < 0 and fb['min_distance_dollars'] >= 0:
-            report(f"Buy waiting: BRTI gap {distance:+.2f} dollars is opposite to Live {direction}; fallback requires more than {fb['min_distance_dollars']:g} dollars in that direction.")
-            return False
-        if fb['min_distance_dollars'] is not None and directional_distance <= fb['min_distance_dollars']:
-            report(f"Buy waiting: BRTI gap in Live {direction} direction is {directional_distance:.2f} dollars; fallback requires more than {fb['min_distance_dollars']:g} dollars.")
-            return False
-        settings = dict(settings, min_price_cents=fb['min_price_cents'], max_price_cents=fb['max_price_cents'],
-                        contracts=fb['contracts'], purchase_minute_from=fb['minute_from'], purchase_minute_to=fb['minute_to'],
-                        required_models=fb['required_models'], agreement_basis='live')
-        if any(prediction.get('model_directions', {}).get(name) != direction
-               for name in fb['required_models']):
-            report('Order skipped: selected fallback models must all agree with the fresh Live recommendation.')
-            return False
+        if fb.get('entry_mode') == 'price':
+            if not fb['enabled']:
+                return False
+            direction = purchase_direction(prediction)
+            if direction is not None and not price_fallback_gap_allows(prediction, fb, direction):
+                report(f"Buy waiting: fresh BRTI gap in {direction} direction must be strictly above ${fb['min_distance_dollars']:g}.")
+                return False
+        else:
+            brti, target = prediction.get('brti_price'), prediction.get('target')
+            direction = prediction.get('live_direction')
+            if not fb['enabled'] or asset != 'BTC' or not isinstance(brti, (int, float)) or not math.isfinite(brti) or not isinstance(target, (int, float)):
+                report('Buy waiting: fallback needs an enabled BTC rule and fresh BRTI/target data.')
+                return False
+            distance = brti - target
+            if direction not in ('UP / ABOVE', 'DOWN / BELOW'):
+                report('Buy waiting: a fresh Live direction is not available for the fallback rule.')
+                return False
+            directional_distance = distance if direction == 'UP / ABOVE' else -distance
+            if fb['min_distance_dollars'] is not None and directional_distance < 0 and fb['min_distance_dollars'] >= 0:
+                report(f"Buy waiting: BRTI gap {distance:+.2f} dollars is opposite to Live {direction}; fallback requires more than {fb['min_distance_dollars']:g} dollars in that direction.")
+                return False
+            if fb['min_distance_dollars'] is not None and directional_distance <= fb['min_distance_dollars']:
+                report(f"Buy waiting: BRTI gap in Live {direction} direction is {directional_distance:.2f} dollars; fallback requires more than {fb['min_distance_dollars']:g} dollars.")
+                return False
+            settings = dict(settings, min_price_cents=fb['min_price_cents'], max_price_cents=fb['max_price_cents'],
+                            contracts=fb['contracts'], purchase_minute_from=fb['minute_from'], purchase_minute_to=fb['minute_to'],
+                            required_models=fb['required_models'], agreement_basis='live')
+            if any(prediction.get('model_directions', {}).get(name) != direction
+                   for name in fb['required_models']):
+                report('Order skipped: selected fallback models must all agree with the fresh Live recommendation.')
+                return False
     else:
         direction = purchase_direction(prediction)
+    if direction is None and not force_buy and settings['agreement_basis'] == 'off':
+        if not in_purchase_window(settings, start, end):
+            report(f"Waiting for purchase window: minute {settings['purchase_minute_from']:g} to {settings['purchase_minute_to']:g} after round start.")
+            return False
+        quotes = prediction.get('contract_prices') or {}
+        def shown(key):
+            value = quotes.get(key)
+            return f'{value:g}¢' if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else 'unavailable'
+        report(f"Buy waiting: Yes {shown('yes_cents')}, No {shown('no_cents')}; exactly one side must be strictly above {settings['min_price_cents']:g}¢ and below {settings['max_price_cents']:g}¢ (price-only entry).")
+        return False
     if direction is None:
         report('Order skipped: selected models must all agree with the selected Final prediction / fresh Live recommendation basis.')
         return False
-    if not entry_consensus_allows(prediction, direction):
+    if not force_buy and not entry_consensus_allows(prediction, direction):
         report(entry_consensus_reason())
         return False
-    if not force_buy and not entry_stability.allows(prediction, direction, datetime.now().astimezone()):
-        value = prediction.get('entry_stability') or {}
-        report(f"Buy waiting: BTC stability {value.get('seconds', 0):.1f}s; requires {settings['entry_stability']['seconds']:g}s on the {direction} side of the target with fresh quotes.")
+    stability_reason = None if force_buy else entry_stability.blocking_reason(prediction, direction, datetime.now().astimezone())
+    if stability_reason:
+        report('Buy waiting: ' + stability_reason)
         return False
-    if not prediction.get("live_snapshot"):
+    if settings["agreement_basis"] != "off" and settings["min_live_strength"] != "off" and not prediction.get("live_snapshot"):
         report("Waiting for a fresh Live recommendation before preparing the order.")
         return False
-    if not live_strength_matches(prediction):
+    if not force_buy and not live_strength_matches(prediction):
         report(f"Buy waiting: Live minute recommendation strength must be at least {settings['min_live_strength']}.")
         return False
     if not in_purchase_window(settings, start, end):
         report(f"Waiting for purchase window: minute {settings['purchase_minute_from']:g} to {settings['purchase_minute_to']:g} after round start.")
         return False
-    if not contract_price_rising(prediction, direction, start, end):
+    if not force_buy and not contract_price_rising(prediction, direction, start, end):
         report(f"Buy waiting: need an upward overall trend over {settings['contract_trend_changes']} contract changes and a fresh quote.")
+        return False
+    resting_price = queued_gtd_limit(settings, fb) if fallback else None
+    if fallback and fb.get('queue_gtd_buy') and settings['time_in_force'] == 'good_till_date' and resting_price is None:
+        report('Buy waiting: the configured price range has no valid whole-cent GTD limit.')
         return False
     min_price = settings["min_price_cents"]
     max_price = settings["max_price_cents"]
@@ -783,7 +953,7 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
     if not side:
         report('Buy skipped: no valid contract side for the current direction.')
         return False
-    if effective_test_mode(prediction):
+    if effective_test_mode(prediction, force_buy=force_buy):
         price = (prediction.get('contract_prices') or {}).get(
             'yes_cents' if direction == 'UP / ABOVE' else 'no_cents')
         if not isinstance(price, (int, float)) or isinstance(price, bool) or not min_price < price < max_price:
@@ -803,7 +973,7 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
             'purchase_rule': 'force_buy' if force_buy else 'fallback' if fallback else 'primary',
             'fallback_rule_number': fallback_index+1 if fallback else None,
             'conditions': dict(settings, rule='force_buy' if force_buy else 'fallback' if fallback else 'primary'),
-            'live_recommendation': prediction['live_snapshot'],
+            'live_recommendation': prediction.get('live_snapshot'),
             'simulation_price_source': 'displayed_contract_quote',
             'btc_price': prediction.get('brti_price'),
         }
@@ -816,11 +986,30 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
             return False
         report(f'Test filled: {side}, {contracts} virtual contracts at {price:g}¢.')
         return True
-    target = read_event_target(page, asset, start, end)
+    try:
+        target = read_event_target(page, asset, start, end)
+    except PendingTargetError:
+        report(PENDING_ORDER_MESSAGE)
+        return False
     if target != prediction["target"]:
         raise ValueError('Browser target does not match the frozen prediction.')
     selected = page.get_by_role('button', name=side, exact=True)
-    if not selected.is_enabled():
+    if selected.count() != 1 or not selected.is_visible():
+        failures = getattr(page, '_robinhood_failures', [])
+        account_error = isinstance(failures, list) and any(
+            item.get('status', 0) >= 500 and '/ceres/v1/accounts/' in item.get('url', '')
+            for item in failures)
+        detail = ' Robinhood account-data API returned a server error (HTTP 500).' if account_error else ''
+        report(f'Buy waiting: Robinhood trading panel / {side} button is unavailable.{detail} Refreshing the event.')
+        try:
+            diagnostic = Path(__file__).resolve().parent / 'outputs' / 'robinhood-buy-button-missing.png'
+            page.screenshot(path=str(diagnostic), timeout=3000)
+            diagnostic.with_suffix('.html').write_text(page.content())
+        except Exception:
+            pass
+        page.reload(wait_until='domcontentloaded', timeout=60000)
+        return False
+    if not selected.is_enabled(timeout=3000):
         report(f'Buy waiting: Robinhood {side} button is disabled.')
         return False
     selected.click(timeout=3000)
@@ -832,7 +1021,7 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
         report('Buy waiting: the Contracts input is missing, ambiguous or disabled; the buy form may not be open.')
         return False
     limit = page.get_by_role('textbox', name=re.compile(r'^Limit Price'))
-    price = limit_cents(limit.input_value(timeout=3000) or limit.get_attribute('placeholder', timeout=3000) or '')
+    price = resting_price if resting_price is not None else limit_cents(limit.input_value(timeout=3000) or limit.get_attribute('placeholder', timeout=3000) or '')
     if not min_price < price < max_price:
         report(f'{side}: Limit Price {price:g}¢; waiting for a price above {min_price:g}¢ and below {max_price:g}¢.')
         return False
@@ -848,6 +1037,10 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
         report('Buy waiting: Contracts input changed or became unavailable after selecting Time in force.')
         return False
     quantity.fill(contracts, timeout=3000)
+    if resting_price is not None and not apply_limit_price(limit, resting_price):
+        clear_contract_quantity(quantity)
+        report('GTD buy not submitted: could not verify the configured limit price.')
+        return False
     price = limit_cents(limit.input_value(timeout=3000) or limit.get_attribute('placeholder', timeout=3000) or '')
     if not in_purchase_window(settings, start, end) or not min_price < price < max_price or not buy_prediction_matches(get_prediction(asset, start, end), prediction, fb if fallback or force_buy else None, force_buy=force_buy):
         clear_contract_quantity(quantity)
@@ -872,7 +1065,7 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
         clear_contract_quantity(quantity)
         report('Draft cleared: purchase window closed before order review.')
         return False
-    if not verify_contract_price_trend(page, get_prediction(asset, start, end), direction, asset, start, end, report):
+    if not force_buy and not verify_contract_price_trend(page, get_prediction(asset, start, end), direction, asset, start, end, report):
         clear_contract_quantity(quantity)
         return False
     page.get_by_role(
@@ -883,7 +1076,7 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
         page.reload(wait_until='domcontentloaded', timeout=60000)
         return False
     purchase = {"status": "attempted", "direction": direction,
-                "direction_source": "live_recommendation" if direction != prediction["direction"] else "final_prediction",
+                "direction_source": "price_range" if settings["agreement_basis"] == "off" else "live_recommendation" if direction != prediction["direction"] else "final_prediction",
                 "target": target, "contracts": int(contracts), "limit_price_cents": price,
                 "purchase_rule": "force_buy" if force_buy else "fallback" if fallback else "primary",
                 "fallback_rule_number": fallback_index + 1 if fallback else None,
@@ -892,7 +1085,7 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
                                ("min_price_cents", "max_price_cents", "contracts", "required_models", "agreement_basis", "purchase_minute_from", "purchase_minute_to", "time_in_force", "min_live_strength", "entry_stability", "require_final_live_agreement", "min_model_agreement")}, contract_trend_changes=settings["contract_trend_changes"], contract_trend_method="linear_regression", rule="force_buy" if force_buy else "fallback" if fallback else "primary", fallback=settings["fallback"] if fallback else None, fallback_rule_number=fallback_index + 1 if fallback else None),
                 "source_url": page.url,
                 "attempted_at": datetime.now().astimezone().isoformat(),
-                "live_recommendation": prediction["live_snapshot"]}
+                "live_recommendation": prediction.get("live_snapshot")}
     if force_buy:
         purchase["conditions"]["force_buy"] = dict(settings["force_buy"])
     if not in_purchase_window(settings, start, end) or not buy_prediction_matches(get_prediction(asset, start, end), prediction, fb if fallback or force_buy else None, force_buy=force_buy):
@@ -901,7 +1094,7 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
         page.reload(wait_until='domcontentloaded', timeout=60000)
         return False
     submitted_at = datetime.now().astimezone()
-    if not verify_contract_price_trend(page, get_prediction(asset, start, end), direction, asset, start, end, report):
+    if not force_buy and not verify_contract_price_trend(page, get_prediction(asset, start, end), direction, asset, start, end, report):
         clear_contract_quantity(quantity)
         page.reload(wait_until='domcontentloaded', timeout=60000)
         return False
@@ -921,18 +1114,63 @@ def prepare_contract_form(page, asset, start, end, get_prediction, report, recor
     purchase['attempted_at'] = datetime.now().astimezone().isoformat()
     if record_purchase and record_purchase(asset, start, end, purchase) is False:
         raise ValueError("Could not save the purchase conditions and Live snapshot; order not submitted.")
+    page._robinhood_order_error = None
     page.get_by_role(
         'button', name='Buy', exact=True
     ).click(timeout=3000)
     if record_purchase:
-        record_purchase(asset, start, end, {"status": "submitted", "target": target,
-                                           "submitted_at": submitted_at.isoformat(),
-                                           "purchase_minute": round((submitted_at - start).total_seconds() / 60, 2)})
+        if resting_price is not None:
+            if not confirm_queued_buy_acceptance(page,asset,start,end,purchase,record_purchase,report):
+                return True
+        else:
+            record_purchase(asset, start, end, {"status": "submitted", "target": target,
+                                               "submitted_at": submitted_at.isoformat(),
+                                               "purchase_minute": round((submitted_at - start).total_seconds() / 60, 2)})
         if observe_filled_order(page, asset, start, end, record_purchase):
             report(f'Filled: {side}, Contracts {contracts}, Limit Price {price:g}¢.')
             return True
-    report(f'Submitted: {side}, Contracts {contracts}; waiting for Done and full Filled quantity.')
+    report(f'Submitted GTD limit: {side}, Contracts {contracts} at {price:g}¢; pending until a fill is confirmed.' if resting_price is not None else f'Submitted: {side}, Contracts {contracts}; waiting for Done and full Filled quantity.')
     return True
+
+
+def confirm_queued_buy_acceptance(page, asset, start, end, purchase, record_purchase, report):
+    """A Buy click is an attempt, not proof that Robinhood accepted an order."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    done = page.get_by_role('button', name='Done', exact=True)
+    try:
+        done.first.wait_for(state='visible', timeout=5000)
+    except PlaywrightTimeoutError:
+        pass
+    text = normalize_event_text(page.locator('body').inner_text(timeout=5000))
+    visible_done = any(item.is_visible() for item in done.all())
+    quantities = re.findall(r'\bFilled quantity\s*:?\s*(\d+)\s+of\s+(\d+)\b', text, re.I)
+    side = 'Yes' if purchase['direction'] == 'UP / ABOVE' else 'No'
+    labels = re.findall(r'\b(Yes|No)\s*[·•]\s*\$([\d,]+(?:\.\d+)?)\s+or above', text, re.I)
+    side_matches = (side.lower(), purchase['target']) in {(s.lower(),float(t.replace(',', ''))) for s,t in labels}
+    accepted = re.search(r'\border (?:is )?(?:placed|submitted|received|filled)\b|\byour order\b.{0,100}\bplaced\b', text, re.I)
+    error = re.search(r'\b(?:rejected|failed|something went wrong|insufficient (?:funds|buying power)|cannot place|unable to (?:place|submit)|invalid (?:price|limit))\b', text, re.I)
+    if (visible_done and accepted and not error and side_matches and len(quantities)==1
+            and int(quantities[0][1]) == purchase['contracts']
+            and 0 <= int(quantities[0][0]) <= purchase['contracts']
+            and read_event_target(page, asset, start, end) == purchase['target']):
+        return bool(record_purchase(asset,start,end,{'target':purchase['target'],'status':'submitted',
+            'submitted_at':datetime.now().astimezone().isoformat(),
+            'purchase_minute':round((datetime.now().astimezone()-start).total_seconds()/60,2),
+            'submission_confirmed_by':'visible_order_placed_receipt','submission_error':None}))
+    alerts = page.get_by_role('alert').all()
+    messages = [normalize_event_text(item.inner_text()) for item in alerts if item.is_visible()]
+    network_error = getattr(page, '_robinhood_order_error', None)
+    message = '; '.join(messages)[:400] or (network_error if isinstance(network_error,str) else None) or (error.group(0) if error else 'No matching order-placed receipt from Robinhood.')
+    try:
+        diagnostic = Path(__file__).resolve().parent/'outputs'/'robinhood-buy-acceptance-unverified.png'
+        page.screenshot(path=str(diagnostic),timeout=3000)
+        diagnostic.with_suffix('.html').write_text(page.content())
+    except Exception:
+        pass
+    record_purchase(asset,start,end,{'target':purchase['target'],'submission_error':message,
+                                    'submission_confirmed_by':None})
+    report(f'GTD buy acceptance NOT confirmed by Robinhood: {message} Attempt retained to prevent duplicate orders; not counted as pending or filled.')
+    return False
 
 
 def observe_filled_order(page, asset, start, end, record_purchase):
@@ -1120,8 +1358,29 @@ def force_close_matches(prediction, price, start, end, now=None):
                 and force_exit_matches(prediction, price, start, end, now, 'force_close'))
 
 
+def post_buy_chop_matches(prediction, price, start, end, now=None):
+    if not prediction or start is None or end is None:
+        return False
+    purchase = prediction.get('purchase') or {}
+    config = (prediction.get('order_settings') or {}).get('post_buy_chop_exit') or order_settings.POST_BUY_CHOP_DEFAULTS
+    measured = prediction.get('post_buy_chop') or {}
+    now = now or datetime.now().astimezone()
+    token = purchase.get('attempted_at') or purchase.get('submitted_at')
+    if (not config.get('enabled') or purchase.get('status') != 'filled' or purchase.get('close_order')
+            or purchase.get('target') != prediction.get('target')
+            or purchase.get('direction') not in ('UP / ABOVE', 'DOWN / BELOW')
+            or not start <= now < end or not token or measured.get('purchase_token') != token
+            or measured.get('source') != config.get('source')
+            or measured.get('count', 0) < config.get('crossings', 3)
+            or not isinstance(price, (int, float)) or isinstance(price, bool)
+            or not math.isfinite(price) or not 0 < price <= 100):
+        return False
+    profit = estimated_close_profit_per_ct_cents(purchase, price)
+    return profit is not None and profit >= config.get('profit_per_ct_cents', 10)
+
+
 def sale_conditions_match(prediction, price, start, end, now=None):
-    return force_close_matches(prediction, price, start, end, now) or stop_loss_matches(prediction, price, start, end, now) or close_conditions_match(prediction, price, start, end, now)
+    return force_close_matches(prediction, price, start, end, now) or stop_loss_matches(prediction, price, start, end, now) or post_buy_chop_matches(prediction, price, start, end, now) or close_conditions_match(prediction, price, start, end, now)
 
 
 def prepare_fallback_forms(page, asset, start, end, get_prediction, report, record_purchase):
@@ -1137,9 +1396,9 @@ def prepare_fallback_forms(page, asset, start, end, get_prediction, report, reco
         if prepare_contract_form(page, asset, start, end, get_prediction, messages.append,
                 record_purchase, fallback=True, fallback_index=index):
             if messages:
-                report(f'Fallback {index+1}: {messages[-1]}')
+                report(f"{rule.get('name') or f'Fallback {index+1}'}: {messages[-1]}")
             return True
-        reasons.append(f"Fallback {index+1}: {messages[-1] if messages else 'No qualifying entry.'}")
+        reasons.append(f"{rule.get('name') or f'Fallback {index+1}'}: {messages[-1] if messages else 'No qualifying entry.'}")
     if reasons:
         report('\n'.join(reasons))
     return False
@@ -1148,7 +1407,8 @@ def prepare_fallback_forms(page, asset, start, end, get_prediction, report, reco
 def observe_close_receipt(page, asset, start, end, get_prediction, record_purchase, report):
     prediction = get_prediction(asset, start, end)
     closing = (prediction or {}).get('purchase', {}).get('close_order') or {}
-    if closing.get('status') not in ('attempted', 'submitted'):
+    if closing.get('status') not in ('attempted', 'submitted') and not (
+            closing.get('status') == 'cancelled' and closing.get('reconcile_pending')):
         return False
     done = page.get_by_role('button', name='Done', exact=True)
     if not any(control.is_visible() for control in done.all()):
@@ -1219,6 +1479,9 @@ def submit_close_review(page, asset, start, end, prediction, report, record_purc
         settings = dict(order_settings.validate(current['order_settings'])['force_close'])
     if stop_triggered:
         settings = dict(settings, time_in_force=trade_exit_settings(current)['stop_loss']['time_in_force'])
+    chop_triggered = not forced and not stop_triggered and post_buy_chop_matches(current, price, start, end)
+    if chop_triggered:
+        settings = dict(current['order_settings']['post_buy_chop_exit'])
     if (not label or label[1].lower() != side.lower()
             or float(label[2].replace(',', '')) != target
             or not reviewed_quantity or int(reviewed_quantity[1]) != contracts
@@ -1233,7 +1496,8 @@ def submit_close_review(page, asset, start, end, prediction, report, record_purc
         return False
     closing = {'status': 'attempted', 'contracts': contracts, 'direction': purchase['direction'],
                'limit_price_cents': price, 'time_in_force': settings['time_in_force'], 'conditions': settings,
-               'reason': 'force_close' if forced else 'stop_loss' if stop_triggered else 'close_conditions',
+               'reason': 'force_close' if forced else 'stop_loss' if stop_triggered else 'post_buy_chop' if chop_triggered else 'close_conditions',
+               'post_buy_chop': dict(current.get('post_buy_chop') or {}) if chop_triggered else None,
                'stop_loss': dict(trade_exit_settings(current)['stop_loss'],
                                  peak_bid_cents=purchase.get('stop_loss_peak_bid_cents')) if stop_triggered else None,
                'attempted_at': datetime.now().astimezone().isoformat()}
@@ -1283,7 +1547,12 @@ def prepare_virtual_close(asset, start, end, prediction, get_prediction, report,
                'execution_price_cents': price, 'attempted_at': stamp,
                'reason': 'force_close' if force_close_matches(prediction, price, start, end)
                          else 'stop_loss' if stop_loss_matches(prediction, price, start, end)
+                         else 'post_buy_chop' if post_buy_chop_matches(prediction, price, start, end)
                          else 'close_conditions', 'simulation_price_source': 'displayed_contract_quote'}
+    if closing['reason'] == 'post_buy_chop':
+        closing['post_buy_chop'] = dict(prediction.get('post_buy_chop') or {})
+        closing['conditions'] = dict(prediction['order_settings']['post_buy_chop_exit'])
+        closing['time_in_force'] = closing['conditions']['time_in_force']
     if record_purchase(asset, start, end, {'target': target, 'close_order': closing}) is False:
         return False
     if record_purchase(asset, start, end, {'target': target, 'close_order': {
@@ -1292,6 +1561,134 @@ def prepare_virtual_close(asset, start, end, prediction, get_prediction, report,
         return False
     report(f'Test closed: {contracts} virtual contracts at {price:g}¢.')
     return True
+
+
+def clear_cancelled_ioc_close(page, asset, start, end, prediction, record_purchase, report):
+    purchase = (prediction or {}).get('purchase') or {}
+    closing = purchase.get('close_order') or {}
+    if (closing.get('status') not in ('attempted', 'submitted')
+            or closing.get('time_in_force') != 'ioc' or purchase.get('test_mode')):
+        return False
+    try:
+        stamps = [datetime.fromisoformat(closing[key]) for key in ('attempted_at', 'submitted_at') if closing.get(key)]
+        if not stamps or (datetime.now().astimezone()-max(stamps)).total_seconds() < 5:
+            return False
+    except (TypeError, ValueError):
+        return False
+    text = page.locator('body').inner_text(timeout=5000)
+    terminal = re.search(r'(?im)^\s*(?:Order(?: status)?\s*:?\s*)?(?:cancelled|canceled|expired|rejected)[.!]?\s*$', text)
+    quantities = re.findall(r'\bFilled quantity\s*:?\s*(\d+)\s+of\s+(\d+)\b', text, re.I)
+    side = 'Yes' if purchase.get('direction') == 'UP / ABOVE' else 'No'
+    labels = re.findall(r'\b(Yes|No)\s*[·•]\s*\$([\d,]+(?:\.\d+)?)\s+or above', normalize_event_text(text), re.I)
+    if (not terminal or quantities != [('0', str(closing.get('contracts')))]
+            or {(s.lower(), float(t.replace(',', ''))) for s, t in labels} != {(side.lower(), purchase.get('target'))}
+            or read_event_target(page, asset, start, end) != purchase.get('target')):
+        return False
+    # Refresh before releasing the close so a stale receipt cannot confirm a retry.
+    page.reload(wait_until='domcontentloaded', timeout=60000)
+    if not record_purchase(asset, start, end, {'target': purchase['target'], 'close_order': {
+            'status': 'cancelled', 'time_in_force': 'ioc', 'filled_quantity': 0,
+            'receipt_contracts': closing['contracts'],
+            'expected_attempted_at': closing.get('attempted_at'),
+            'expected_submitted_at': closing.get('submitted_at'),
+            'confirmed_by': 'visible_cancelled_ioc_receipt',
+            'cancelled_at': datetime.now().astimezone().isoformat()}}):
+        return False
+    report('IOC close cancelled with zero fills after 5 seconds; holding retained and close conditions can qualify again.')
+    return True
+
+
+def timeout_ioc_close(page, asset, start, end, prediction, record_purchase, report):
+    purchase = (prediction or {}).get('purchase') or {}
+    closing = purchase.get('close_order') or {}
+    if closing.get('time_in_force') != 'ioc' or purchase.get('test_mode'):
+        return False
+    if closing.get('status') in ('attempted', 'submitted'):
+        try:
+            stamps = [datetime.fromisoformat(closing[key]) for key in ('attempted_at', 'submitted_at') if closing.get(key)]
+            if not stamps or (datetime.now().astimezone()-max(stamps)).total_seconds() < 5:
+                return False
+        except (TypeError, ValueError):
+            return False
+        if not record_purchase(asset, start, end, {'target': purchase['target'], 'close_order': {
+                'status': 'cancelled', 'cancellation_scope': 'app_record',
+                'cancellation_reason': 'ioc_confirmation_timeout', 'reconcile_pending': True,
+                'expected_attempted_at': closing.get('attempted_at'),
+                'expected_submitted_at': closing.get('submitted_at'),
+                'cancelled_at': datetime.now().astimezone().isoformat()}}):
+            return False
+        report('IOC close cancelled in the app: no fill confirmation within 5 seconds. Verifying remaining holding before retry.')
+        return True
+    if closing.get('status') != 'cancelled' or not closing.get('reconcile_pending'):
+        return False
+    page.reload(wait_until='domcontentloaded', timeout=60000)
+    evidence = []
+    observe_positions_section(page, asset, start, end, lambda *args: evidence.append(args[3]) or True)
+    verified = any(item.get('target') == purchase.get('target')
+                   and item.get('position_direction') == purchase.get('direction')
+                   and item.get('available_contracts') == purchase.get('contracts') for item in evidence)
+    if not verified:
+        report('IOC close cancelled in the app; waiting to verify the full holding before retrying.')
+        return True
+    saved = record_purchase(asset, start, end, {'target': purchase['target'], 'close_order': {
+        'status': 'cancelled', 'confirmed_by': 'verified_holding_after_ioc_timeout',
+        'filled_quantity': 0, 'receipt_contracts': closing['contracts'],
+        'expected_attempted_at': closing.get('attempted_at'),
+        'expected_submitted_at': closing.get('submitted_at'), 'reconcile_pending': False}})
+    if saved:
+        report('IOC close cancelled; full holding verified. Close conditions can qualify again.')
+    return True
+
+
+def observe_history_close(page, asset, start, end, prediction, record_purchase, report):
+    purchase = (prediction or {}).get('purchase') or {}
+    if purchase.get('status') != 'filled' or (purchase.get('close_order') or {}).get('status') == 'filled':
+        return False
+    try:
+        bought = datetime.fromisoformat(purchase.get('filled_at') or purchase.get('submitted_at') or purchase['attempted_at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    items = page.locator('[data-testid="activity-item"]').all()
+    if not isinstance(items, list):
+        return False
+    side = 'Yes' if purchase.get('direction') == 'UP / ABOVE' else 'No'
+    for item in items:
+        button = item.get_by_role('button').first
+        heading = normalize_event_text(button.inner_text())
+        match = re.search(r'\$([\d,]+(?:\.\d+)?)\s+or above\s+Limit Sell\s+(Yes|No)\b', heading, re.I)
+        if not match or float(match[1].replace(',', '')) != purchase.get('target') or match[2].lower() != side.lower():
+            continue
+        content = item.locator('[data-testid="rh-ExpandableItem-content"]')
+        if not content.is_visible():
+            button.click(timeout=3000)
+        fields = {}
+        for cell in content.locator('[data-testid="cell-label"]').all():
+            text = normalize_event_text(cell.inner_text())
+            for label in ('Order status', 'Filled quantity', 'Avg filled price', 'Commission and fees', 'Filled'):
+                if text.startswith(label+' '):
+                    fields[label] = text[len(label):].strip()
+                    break
+        quantity = str(purchase.get('contracts'))
+        if fields.get('Order status') != 'Filled' or fields.get('Filled quantity') != f'{quantity} of {quantity}':
+            continue
+        try:
+            stamp = datetime.strptime(fields['Filled'], '%b %d, %Y at %I:%M %p').replace(tzinfo=datetime.now().astimezone().tzinfo)
+            price = float(fields['Avg filled price'].replace('$', '').replace(',', ''))*100
+            fees = float(fields['Commission and fees'].replace('$', '').replace(',', ''))
+            if not bought < stamp < end or stamp < start or not 0 <= price <= 100 or not math.isfinite(fees) or fees < 0:
+                continue
+        except (KeyError, ValueError, TypeError):
+            continue
+        if read_event_target(page, asset, start, end) != purchase.get('target'):
+            return False
+        if record_purchase(asset, start, end, {'target': purchase['target'], 'history_close': {
+                'status': 'filled', 'contracts': purchase['contracts'], 'execution_price_cents': price,
+                'fees_dollars': fees, 'filled_at': stamp.isoformat(),
+                'purchase_token': purchase.get('attempted_at') or purchase.get('submitted_at'),
+                'confirmed_by': 'visible_filled_sell_history'}}):
+            report(f'Close confirmed from Robinhood history: {quantity} {side} contracts filled at {price:g}¢.')
+            return True
+    return False
 
 
 def prepare_close_order(page, asset, start, end, get_prediction, report, record_purchase):
@@ -1303,10 +1700,16 @@ def prepare_close_order(page, asset, start, end, get_prediction, report, record_
         return prepare_virtual_close(asset, start, end, prediction, get_prediction, report, record_purchase)
     if (prediction.get('order_settings') or {}).get('test_mode'):
         return False
+    if observe_history_close(page, asset, start, end, prediction, record_purchase, report):
+        return True
     if purchase.get('close_order'):
         if purchase['close_order'].get('status') == 'filled':
             return False
         if not observe_close_receipt(page, asset, start, end, get_prediction, record_purchase, report):
+            if clear_cancelled_ioc_close(page, asset, start, end, prediction, record_purchase, report):
+                return True
+            if timeout_ioc_close(page, asset, start, end, prediction, record_purchase, report):
+                return True
             closing = purchase['close_order']
             report(f"Close {closing.get('status', 'unconfirmed')}: waiting for Done and Filled quantity {closing.get('contracts')} of {closing.get('contracts')}; new buys are blocked until the full close is confirmed.")
         return True
@@ -1353,6 +1756,13 @@ def prepare_close_order(page, asset, start, end, get_prediction, report, record_
             if label and label[1].lower() == side.lower() and float(label[2].replace(',', '')) == target:
                 panels.append((button, panel))
     if len(panels) != 1:
+        try:
+            diagnostic = Path(__file__).resolve().parent / 'outputs' / 'robinhood-close-panel-missing.png'
+            if not diagnostic.exists() or datetime.now().timestamp()-diagnostic.stat().st_mtime > 30:
+                page.screenshot(path=str(diagnostic), timeout=3000)
+                diagnostic.with_suffix('.html').write_text(page.content())
+        except Exception:
+            pass
         report(f'Close waiting: the {side} holding Close panel is not visible.')
         return False
     close_all, panel = panels[0]
@@ -1386,6 +1796,11 @@ def prepare_close_order(page, asset, start, end, get_prediction, report, record_
             peak = purchase.get('stop_loss_peak_bid_cents')
             threshold = peak - stop['drop_cents'] if isinstance(peak, (int, float)) and not isinstance(peak, bool) and math.isfinite(peak) else None
             report(f"Close waiting: {side} bid {price:g}¢; stop loss requires bid at {threshold:g}¢ or lower AND strictly below {stop['max_price_cents']:g}¢, within minutes {stop['minute_from']:g}–{stop['minute_to']:g}." if threshold is not None else 'Close waiting: trailing stop loss needs an observed peak bid.')
+        elif (prediction.get('order_settings') or {}).get('post_buy_chop_exit', {}).get('enabled'):
+            config = prediction['order_settings']['post_buy_chop_exit']
+            count = (prediction.get('post_buy_chop') or {}).get('count', 0)
+            profit = estimated_close_profit_per_ct_cents(purchase, price)
+            report(f"Post-buy exit: {count}/{config['crossings']} crossings since fill; net profit {profit:.4f}¢/CT; needs at least {config['profit_per_ct_cents']:g}¢/CT after crossings arm the exit." if profit is not None else 'Post-buy exit: waiting for a verified profitable bid.')
         else:
             profit = estimated_close_profit_per_ct_cents(purchase, price)
             shown_profit = f'{profit:.4f}¢/CT' if profit is not None else 'unavailable'
@@ -1402,7 +1817,8 @@ def prepare_close_order(page, asset, start, end, get_prediction, report, record_
         return False
     stop_triggered = stop_loss_matches(prediction, price, start, end)
     forced = force_close_matches(prediction, price, start, end)
-    tif = order_settings.validate(prediction['order_settings'])['force_close']['time_in_force'] if forced else stop['time_in_force'] if stop_triggered else settings['time_in_force']
+    chop_triggered = not forced and not stop_triggered and post_buy_chop_matches(prediction, price, start, end)
+    tif = order_settings.validate(prediction['order_settings'])['force_close']['time_in_force'] if forced else stop['time_in_force'] if stop_triggered else prediction['order_settings']['post_buy_chop_exit']['time_in_force'] if chop_triggered else settings['time_in_force']
     select_time_in_force(panel, tif, menu_page=page)
     quantity_input.fill(str(contracts), timeout=3000)
     if quantity_input.input_value(timeout=3000) != str(contracts):
@@ -1436,7 +1852,7 @@ def clear_cancelled_ioc(page, asset, start, end, get_prediction, record_purchase
             return False
         try:
             stamps = [datetime.fromisoformat(purchase[key]) for key in ('attempted_at', 'submitted_at') if purchase.get(key)]
-            if not stamps or (datetime.now().astimezone()-max(stamps)).total_seconds() < 10:
+            if not stamps or (datetime.now().astimezone()-max(stamps)).total_seconds() < 5:
                 return False
         except (ValueError, TypeError):
             return False
@@ -1469,7 +1885,7 @@ def clear_cancelled_ioc(page, asset, start, end, get_prediction, record_purchase
             'expected_submitted_at': purchase.get('submitted_at'),
             'ioc_cleanup_refreshed_at': datetime.now().astimezone().isoformat()}):
         return False
-    report('IOC cancelled with zero filled contracts; cleared the app purchase record after 10 seconds. New buys can qualify again.')
+    report('IOC cancelled with zero filled contracts; cleared the app purchase record after 5 seconds. New buys can qualify again.')
     return True
 
 
@@ -1480,6 +1896,8 @@ def expire_unconfirmed_attempt(page, asset, start, end, get_prediction, record_p
                        and purchase.get('cancellation_reason') == 'attempt_confirmation_timeout'
                        and purchase.get('timeout_refresh_pending'))
     if not pending_refresh:
+        if (purchase.get('conditions') or {}).get('time_in_force') == 'good_till_date':
+            return False
         if purchase.get('status') != 'attempted':
             return False
         try:
@@ -1566,15 +1984,89 @@ def read_available_balance(page):
     return amounts.pop() if len(amounts) == 1 else None
 
 
-def browser_loop(stop, snapshot, accept, report, get_prediction, record_purchase, record_prices=None, *, headless=False, record_balance=None):
+def desktop_browser_environment():
+    """Refresh GUI connection details after a linger service starts before desktop login."""
+    environment = dict(os.environ)
+    keys = {'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'}
+    try:
+        output = subprocess.run(['systemctl', '--user', 'show-environment'],
+                                capture_output=True, text=True, timeout=3, check=True).stdout
+        for line in output.splitlines():
+            key, separator, value = line.partition('=')
+            if separator and key in keys:
+                environment[key] = value
+    except (OSError, subprocess.SubprocessError):
+        pass
+    display = environment.get('DISPLAY', '')
+    match = re.match(r'^(?:unix)?:(\d+)(?:\.\d+)?$', display)
+    x_available = bool(match and Path(f'/tmp/.X11-unix/X{match[1]}').exists())
+    runtime = environment.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    wayland = environment.get('WAYLAND_DISPLAY', '')
+    wayland_available = bool(wayland and (Path(runtime) / wayland).exists())
+    return environment if x_available or wayland_available else None
+
+
+def browser_needs_login(page):
+    text = page.locator('body').inner_text(timeout=5000)
+    path = urlparse(page.url).path.lower()
+    if login_required(text) or path.startswith(('/login', '/challenge', '/mfa')):
+        return True
+    # Public event pages can render without redirecting to the password screen.
+    return (bool(re.search(r'\bLog in\b', text, re.I))
+            and bool(re.search(r'\bSign up\b', text, re.I))
+            and not any(item.is_visible() for item in page.get_by_text('Account', exact=True).all()))
+
+
+def browser_login_complete(page):
+    return (urlparse(page.url).hostname == 'robinhood.com'
+            and not browser_needs_login(page)
+            and any(item.is_visible() for item in page.get_by_text('Account', exact=True).all()))
+
+
+def open_robinhood_browser(playwright, headless, url, environment=None):
+    options = {'viewport': {'width': 1920, 'height': 1080}} if headless else {}
+    if environment is not None:
+        options['env'] = environment
+    context = playwright.chromium.launch_persistent_context(
+        str(PROFILE), channel='chrome', headless=headless, no_viewport=not headless, **options)
+    try:
+        page = context.pages[0] if context.pages else context.new_page()
+        browser_failures = []
+        page._robinhood_failures = browser_failures
+        def capture_failed_response(response):
+            if response.status >= 400:
+                failure = {'status': response.status, 'url': response.url.split('?')[0],
+                           'at': datetime.now().astimezone().isoformat()}
+                if '/event_contract_orders' in failure['url'] or '/fees_for_tentative_order' in failure['url']:
+                    try:
+                        body = response.json()
+                        if isinstance(body, dict):
+                            details = {key: body[key] for key in ('detail','message','error','errors','non_field_errors','limit_price','price') if key in body}
+                            failure['details'] = json.dumps(details)[:1000]
+                    except Exception:
+                        pass
+                    if '/event_contract_orders' in failure['url']:
+                        page._robinhood_order_error = f"Robinhood HTTP {response.status}: {failure.get('details') or 'order rejected'}"
+                browser_failures.append(failure)
+                del browser_failures[:-30]
+                try:
+                    (Path(__file__).resolve().parent / 'outputs' / 'robinhood-network-failures.json').write_text(json.dumps(browser_failures))
+                except OSError:
+                    pass
+        page.on('response', capture_failed_response)
+        page.goto(url, wait_until='domcontentloaded', timeout=60000)
+        return context, page
+    except Exception:
+        context.close()
+        raise
+
+
+def browser_loop(stop, snapshot, accept, report, get_prediction, record_purchase, record_prices=None, *, headless=False, record_balance=None, provisional_target=None):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            str(PROFILE), channel='chrome', headless=headless,
-            no_viewport=not headless,
-            **({'viewport': {'width': 1920, 'height': 1080}} if headless else {}))
-        page = context.pages[0] if context.pages else context.new_page()
-        page.goto(startup_event_url(), wait_until='domcontentloaded', timeout=60000)
+        context, page = open_robinhood_browser(p, headless, startup_event_url())
+        login_visible = False
+        resume_url = startup_event_url()
         attempted = None
         prepared = None
         refreshed_removal = None
@@ -1582,28 +2074,94 @@ def browser_loop(stop, snapshot, accept, report, get_prediction, record_purchase
             asset, start, end, has_target, upcoming = snapshot()
             try:
                 if page.is_closed():
+                    if login_visible:
+                        context.close()
+                        context, page = open_robinhood_browser(p, True, resume_url)
+                        login_visible = False
+                        report('Robinhood login window closed; login will be requested again if still needed.')
+                        stop.wait(5)
+                        continue
                     report('Robinhood browser was closed. Restart the app to reopen it.')
                     break
-                if login_required(page.locator('body').inner_text(timeout=5000)):
-                    report('Robinhood login required: the app browser is signed out. Sign in using the app browser profile to resume contract prices.')
+                if login_visible:
+                    if not browser_login_complete(page):
+                        report('Robinhood login required: complete sign-in in the visible browser. It will hide automatically after login.')
+                        stop.wait(5)
+                        continue
+                    context.close()
+                    context, page = open_robinhood_browser(p, True, resume_url)
+                    login_visible = False
+                    attempted = prepared = refreshed_removal = None
+                    report('Robinhood login completed. Browser hidden; rechecking the current event and order state.')
+                    continue
+                if browser_needs_login(page):
+                    if headless:
+                        environment = desktop_browser_environment()
+                        if environment is None:
+                            report('Robinhood login required: waiting for a desktop session to open the login browser. The app remains running.')
+                            stop.wait(5)
+                            continue
+                        resume_url = startup_event_url()
+                        login_url = page.url
+                        if urlparse(login_url).hostname != 'robinhood.com':
+                            login_url = resume_url
+                        context.close()
+                        try:
+                            context, page = open_robinhood_browser(p, False, login_url, environment)
+                            login_visible = True
+                            report('Robinhood login required: browser opened. Complete sign-in; it will hide automatically afterward.')
+                        except Exception:
+                            context, page = open_robinhood_browser(p, True, resume_url)
+                            report('Robinhood login required: could not open the desktop browser. Waiting for an available desktop session before retrying.')
+                    else:
+                        report('Robinhood login required: complete sign-in in the app browser.')
                     stop.wait(5)
                     continue
                 if record_balance:
                     record_balance(read_available_balance(page))
                 key = (asset, start)
-                if open_current_event(page, stop, report):
+                provisional = provisional_target(asset, start, end) if provisional_target else None
+                event_verified = False
+                try:
+                    read_event_target(page, asset, start, end, provisional_target=provisional)
+                    event_verified = True
+                    attempted = key
+                except ValueError:
+                    pass
+                if not event_verified and open_current_event(page, stop, report):
                     attempted = key
                     continue
                 if attempted != key:
                     refresh_or_open_current(page, stop, report)
                     attempted = key
                     continue
-                if refresh_pending_target(page, stop, report):
+                provisional = provisional_target(asset, start, end) if provisional_target else None
+                # Client-side navigation can leave body empty until the event title loads.
+                # Read/validate the event before deciding whether to use the TBD fallback.
+                try:
+                    read_event_target(page, asset, start, end, provisional_target=provisional)
+                except ValueError as exc:
+                    report(f'Target not recorded: {exc} Refreshing/checking current event in 5 seconds.')
+                    if not stop.wait(5):
+                        refresh_or_open_current(page, stop, report, asset=asset, start=start, end=end)
+                    continue
+                event_text = page.locator('body').inner_text()
+                is_pending = target_is_pending(event_text) and official_target_in_text(event_text) is None
+                if is_pending and provisional is None and refresh_pending_target(page, stop, report):
+                    continue
+                if is_pending and provisional is not None and not has_target:
+                    target = read_event_target(page, asset, start, end, provisional_target=provisional)
+                    accept(target, asset, start, end, page.url, quality='ESTIMATED previous-round last BTC price (Robinhood TBD)')
+                    stop.wait(0.5)
                     continue
                 if record_prices:
                     try:
-                        quote_target = read_event_target(page, asset, start, end)
-                        prices = parse_contract_prices(page.locator('body').inner_text(), quote_target)
+                        quote_target = read_event_target(page, asset, start, end, provisional_target=provisional if is_pending else None)
+                        quote_text = page.locator('body').inner_text()
+                        quote_text = pending_target_text(quote_text, quote_target)
+                        if not is_pending:
+                            accept(quote_target, asset, start, end, page.url)
+                        prices = parse_contract_prices(quote_text, quote_target)
                         record_prices(asset, start, end, quote_target, prices)
                     except ValueError:
                         record_prices(asset, start, end, None, None)
@@ -1624,6 +2182,12 @@ def browser_loop(stop, snapshot, accept, report, get_prediction, record_purchase
                     if prepare_close_order(page, asset, start, end, get_prediction, report, record_purchase):
                         stop.wait(0.5)
                         continue
+                    pending = (current or {}).get('purchase') or {}
+                    if (pending.get('status') in ('attempted', 'submitted')
+                            and not pending.get('submission_confirmed_by')
+                            and (pending.get('conditions') or {}).get('fallback', {}).get('queue_gtd_buy')
+                            and (pending.get('conditions') or {}).get('time_in_force') == 'good_till_date'):
+                        confirm_queued_buy_acceptance(page,asset,start,end,pending,record_purchase,report)
                     if current and current.get('purchase_exists') and not (current.get('purchase') or {}).get('test_mode') and observe_filled_order(page, asset, start, end, record_purchase):
                         prepared = key
                     if current and current.get('purchase_exists') and not (current.get('purchase') or {}).get('test_mode'):
@@ -1665,6 +2229,8 @@ def browser_loop(stop, snapshot, accept, report, get_prediction, record_purchase
                     continue
                 if not accept(target, asset, start, end, page.url):
                     report(f'Read target {target:,.2f}, but round/asset changed or target was already set; retrying.')
+            except PendingTargetError:
+                report('Order verification waiting: Robinhood has not published the official target. Estimated target and contract quotes remain available.')
             except Exception as exc:
                 if recover_browser_timeout(page, exc, report):
                     prepared = None

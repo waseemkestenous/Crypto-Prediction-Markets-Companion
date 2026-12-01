@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 
 PATH = Path(__file__).resolve().parent / 'order_settings.json'
+POST_BUY_CHOP_DEFAULTS = {'enabled': False, 'source': 'bitcoin', 'crossings': 3, 'profit_per_ct_cents': 10.0, 'time_in_force': 'ioc'}
 FALLBACK_DEFAULTS = {'enabled': False, 'minute_from': 13.0, 'minute_to': 15.0, 'min_distance_dollars': 50.0, 'min_price_cents': 70.0, 'max_price_cents': 90.0, 'contracts': 1, 'required_models': []}
 FORCE_BUY_DEFAULTS = dict(FALLBACK_DEFAULTS, enabled=False, minute_from=0.0, minute_to=15.0, min_distance_dollars=None, min_price_cents=0.0, max_price_cents=100.0, time_in_force='ioc')
 MODEL_NAMES = ('Pattern', 'Recent', 'Bootstrap', 'Trend')
@@ -12,13 +13,19 @@ CLOSE_DEFAULTS = {'enabled': False, 'profit_per_ct_cents': 0.0, 'ct_price_above_
 FORCE_CLOSE_DEFAULTS = {'enabled':False,'min_price_cents':0.0,'max_brti_delta_dollars':None,'minute_from':0.0,'minute_to':15.0,'time_in_force':'ioc'}
 LIVE_STRENGTHS = ('EXTREMELY WEAK', 'VERY WEAK', 'WEAK', 'MODERATE', 'STRONG')
 STOP_LOSS_DEFAULTS = {'minute_from':0.0,'minute_to':15.0,'enabled': True, 'drop_cents': 20.0, 'max_price_cents':100.0, 'max_brti_delta_dollars': None, 'time_in_force': 'ioc'}
+REVERSE_PREDICT_DEFAULTS = dict(FALLBACK_DEFAULTS, name='RP', entry_mode='price',
+    minute_from=0.0, minute_to=8.0, min_distance_dollars=None, min_price_cents=0.0,
+    max_price_cents=35.0, contracts=1, contract_trend_changes=0, min_live_strength='off',
+    close_conditions=dict(CLOSE_DEFAULTS, enabled=True, profit_per_ct_cents=15.0,
+                          minute_from=0.0, minute_to=15.0, time_in_force='ioc'),
+    stop_loss=dict(STOP_LOSS_DEFAULTS, enabled=False))
 ACCURACY_BUY_GUARD_DEFAULTS = {'enabled': False, 'min_accuracy_pct': 60.0, 'window_hours': 24.0}
 CHOPPINESS_BUY_GUARD_DEFAULTS = {'enabled': False, 'max_score': 3.0, 'rounds': 3, 'source': 'bitcoin', 'metric': 'midpoint_crossings', 'current_enabled': False, 'current_limit': 7, 'block_next_round': False}
 ENTRY_STABILITY_DEFAULTS = {'enabled': False, 'seconds': 60.0}
 DEFAULTS = {'entry_stability': dict(ENTRY_STABILITY_DEFAULTS), 'test_mode': False, 'choppiness_buy_guard': dict(CHOPPINESS_BUY_GUARD_DEFAULTS), 'accuracy_buy_guard': dict(ACCURACY_BUY_GUARD_DEFAULTS), 'primary_enabled':True, 'force_buy':dict(FORCE_BUY_DEFAULTS), 'force_close':dict(FORCE_CLOSE_DEFAULTS), 'min_live_strength': 'MODERATE', 'stop_loss': dict(STOP_LOSS_DEFAULTS), 'contract_trend_changes': 10, 'fallback': dict(FALLBACK_DEFAULTS), 'purchase_minute_from': 0.0, 'purchase_minute_to': 15.0, 'min_price_cents': 0.0, 'max_price_cents': 60.0, 'contracts': 1, 'initial_balance': 0.0, 'required_models': list(MODEL_NAMES), 'agreement_basis': 'either'}
 
 
-DEFAULTS.update(require_final_live_agreement=False, min_model_agreement=0)
+DEFAULTS.update(require_final_live_agreement=False, min_model_agreement=0, use_previous_round_target=False, post_buy_chop_exit=dict(POST_BUY_CHOP_DEFAULTS))
 
 def optional_brti_delta(value, label):
     if value is None:
@@ -54,7 +61,7 @@ def validate(data):
     if not isinstance(primary_enabled, bool):
         raise ValueError('Enable Primary must be true or false.')
     min_live_strength = data.get('min_live_strength', 'MODERATE')
-    if min_live_strength not in LIVE_STRENGTHS:
+    if min_live_strength not in ('off', *LIVE_STRENGTHS):
         raise ValueError('Select a valid minimum Strength.')
     price = data.get('max_price_cents')
     minimum = data.get('min_price_cents', 0)
@@ -80,13 +87,13 @@ def validate(data):
         raise ValueError('Contracts must be a positive whole number.')
     changes = data.get('contract_trend_changes', 10)
     if isinstance(changes, bool):
-        raise ValueError('Changes must be a positive whole number.')
+        raise ValueError('Changes must be a non-negative whole number.')
     try:
         changes = float(changes)
     except (TypeError, ValueError, OverflowError):
-        raise ValueError('Changes must be a positive whole number.') from None
-    if not math.isfinite(changes) or not 1 <= changes <= 9007199254740991 or not changes.is_integer():
-        raise ValueError('Changes must be a positive whole number.')
+        raise ValueError('Changes must be a non-negative whole number.') from None
+    if not math.isfinite(changes) or not 0 <= changes <= 9007199254740991 or not changes.is_integer():
+        raise ValueError('Changes must be a non-negative whole number.')
     balance = data.get('initial_balance', 0)
     if isinstance(balance, bool):
         raise ValueError('Initial balance must be a nonnegative number.')
@@ -111,6 +118,29 @@ def validate(data):
             or any(not isinstance(name, str) or name not in MODEL_NAMES for name in models)
             or len(set(models)) != len(models)):
         raise ValueError('Select valid models without duplicates, or leave all unchecked.')
+    chop_exit = data.get('post_buy_chop_exit', POST_BUY_CHOP_DEFAULTS)
+    if not isinstance(chop_exit, dict):
+        raise ValueError('Post-buy crossing exit must be an object.')
+    chop_exit = dict(POST_BUY_CHOP_DEFAULTS, **chop_exit)
+    if not isinstance(chop_exit['enabled'], bool) or chop_exit['source'] not in ('bitcoin', 'contract_yes'):
+        raise ValueError('Post-buy exit needs a boolean enabled flag and BTC or Yes source.')
+    count = chop_exit['crossings']
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 1000:
+        raise ValueError('Post-buy crossings must be a whole number from 1 to 1000.')
+    profit = chop_exit['profit_per_ct_cents']
+    if isinstance(profit, bool):
+        raise ValueError('Post-buy net profit must be from 0 to 100 cents per contract.')
+    try:
+        profit = float(profit)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('Invalid post-buy profit.') from None
+    if not math.isfinite(profit) or not 0 <= profit <= 100 or chop_exit['time_in_force'] not in ('ioc', 'good_till_date'):
+        raise ValueError('Invalid post-buy profit or time in force.')
+    chop_exit = {key: chop_exit[key] for key in POST_BUY_CHOP_DEFAULTS}
+    chop_exit['profit_per_ct_cents'] = profit
+    use_previous_round_target = data.get('use_previous_round_target', False)
+    if not isinstance(use_previous_round_target, bool):
+        raise ValueError('Previous-round target fallback must be true or false.')
     require_final_live_agreement = data.get('require_final_live_agreement', False)
     min_model_agreement = data.get('min_model_agreement', 0)
     if not isinstance(require_final_live_agreement, bool):
@@ -118,8 +148,8 @@ def validate(data):
     if isinstance(min_model_agreement, bool) or not isinstance(min_model_agreement, int) or not 0 <= min_model_agreement <= 4:
         raise ValueError('Minimum model agreement must be a whole number from 0 to 4.')
     basis = data.get('agreement_basis', 'either')
-    if basis not in ('final', 'live', 'either', 'both'):
-        raise ValueError('Agreement must use Final prediction, Live, either, or both.')
+    if basis not in ('off', 'final', 'live', 'either', 'both'):
+        raise ValueError('Agreement must use Off, Final prediction, Live, either, or both.')
     fallback = data.get('fallback', FALLBACK_DEFAULTS)
     fallback = validate_fallback(dict({'contract_trend_changes':int(changes), 'min_live_strength':min_live_strength}, **fallback) if isinstance(fallback, dict) else fallback)
     fallbacks = data.get('fallbacks', [fallback])
@@ -278,23 +308,36 @@ def validate(data):
         raise ValueError('Time in force must be IOC or Good till date.')
     return {'entry_stability':stability, 'test_mode':test_mode, 'choppiness_buy_guard':chop, 'accuracy_buy_guard':guard, 'primary_enabled':primary_enabled, 'force_buy':force_buy, 'force_close':manual, 'min_live_strength': min_live_strength, 'stop_loss': stop, 'contract_trend_changes': int(changes), 'time_in_force': time_in_force, 'allow_multi_buy': allow_multi_buy, 'close_conditions': close, 'fallback': fallbacks[0] if fallbacks else dict(FALLBACK_DEFAULTS), 'fallbacks': fallbacks, 'purchase_minute_from': minute_from, 'purchase_minute_to': minute_to, 'min_price_cents': minimum, 'max_price_cents': price, 'contracts': int(numeric_quantity), 'initial_balance': balance,
             'required_models': [name for name in MODEL_NAMES if name in models], 'agreement_basis': basis,
-            'require_final_live_agreement': require_final_live_agreement, 'min_model_agreement': min_model_agreement}
+            'require_final_live_agreement': require_final_live_agreement, 'min_model_agreement': min_model_agreement,
+            'use_previous_round_target': use_previous_round_target, 'post_buy_chop_exit': chop_exit}
 
 
 def validate_fallback(fallback):
     if not isinstance(fallback, dict):
         raise ValueError('Fallback settings must be an object.')
     fallback = dict(FALLBACK_DEFAULTS, **fallback)
-    if 'min_live_strength' in fallback and fallback['min_live_strength'] not in LIVE_STRENGTHS:
+    if fallback.get('name') == 'Reverse Predict':
+        fallback['name'] = 'RP'
+    if 'queue_gtd_buy' in fallback and not isinstance(fallback['queue_gtd_buy'], bool):
+        raise ValueError('Queue GTD buy must be true or false.')
+    if 'time_in_force' in fallback and fallback['time_in_force'] not in ('ioc', 'good_till_date'):
+        raise ValueError('Fallback buy Time in force must be IOC or Good till date.')
+    if fallback.get('queue_gtd_buy') and fallback.get('entry_mode', 'live') != 'live':
+        raise ValueError('Queued GTD buys require a Live direction fallback.')
+    if fallback.get('entry_mode', 'live') not in ('live', 'price'):
+        raise ValueError('Fallback entry mode must be live or price.')
+    if 'name' in fallback and (not isinstance(fallback['name'], str) or len(fallback['name']) > 80):
+        raise ValueError('Fallback name must be text up to 80 characters.')
+    if 'min_live_strength' in fallback and fallback['min_live_strength'] not in ('off', *LIVE_STRENGTHS):
         raise ValueError('Select a valid fallback Strength.')
     if 'contract_trend_changes' in fallback:
         changes = fallback['contract_trend_changes']
         try:
             numeric = float(changes)
         except (TypeError, ValueError, OverflowError):
-            raise ValueError('Fallback Changes must be a positive whole number.') from None
-        if isinstance(changes, bool) or not math.isfinite(numeric) or not 1 <= numeric <= 9007199254740991 or not numeric.is_integer():
-            raise ValueError('Fallback Changes must be a positive whole number.')
+            raise ValueError('Fallback Changes must be a non-negative whole number.') from None
+        if isinstance(changes, bool) or not math.isfinite(numeric) or not 0 <= numeric <= 9007199254740991 or not numeric.is_integer():
+            raise ValueError('Fallback Changes must be a non-negative whole number.')
         fallback['contract_trend_changes'] = int(numeric)
     if not isinstance(fallback['enabled'], bool):
         raise ValueError('Fallback enabled must be true or false.')

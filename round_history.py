@@ -208,7 +208,9 @@ def merged(asset, legacy, include_quotes=True):
         for row in records.values():
             boundary = datetime.fromisoformat(row['round_end'])
             following = by_start.get(boundary)
-            if boundary > now or not following:
+            if (boundary > now or not following
+                    or str(following.get('target_quality', '')).startswith('ESTIMATED')
+                    or str(row.get('target_quality', '')).startswith('ESTIMATED')):
                 continue
             target, settlement = row.get('target'), following.get('target')
             if (not isinstance(target, (int, float)) or not isinstance(settlement, (int, float))

@@ -13,6 +13,7 @@ import round_history
 import choppiness
 import price_history
 import prospective_study
+import post_buy_chop
 import entry_stability
 import logging
 import buy_analysis
@@ -406,7 +407,19 @@ def robinhood_report(message):
         STATE['order_status_logs'].append(entry)
 
 
-def accept_robinhood_target(target, asset, start, end, url):
+def previous_round_last_price(asset, start, end):
+    with LOCK:
+        if not ORDER_SETTINGS.get('use_previous_round_target', False):
+            return None
+    points = price_history.load(asset, start-timedelta(minutes=15), start, include_volatility=False)
+    if not points:
+        return None
+    last = points[-1]
+    age = (start-datetime.fromisoformat(last['observed_at'])).total_seconds()
+    return last['price'] if 0 < age <= 10 else None
+
+
+def accept_robinhood_target(target, asset, start, end, url, quality="AUTO Robinhood browser target"):
     global ANALYSIS_TOKEN
     with LOCK:
         current_start, current_end = current_round_key()
@@ -415,23 +428,25 @@ def accept_robinhood_target(target, asset, start, end, url):
         if (current_start, current_end) != (start, end):
             return False
         # Wait for live_worker to settle/reset the previous round first.
-        if STATE["round_start"] != start or STATE["target"] is not None:
+        upgrading = (STATE["target"] is not None and STATE["target_quality"].startswith('ESTIMATED')
+                     and quality == "AUTO Robinhood browser target")
+        if STATE["round_start"] != start or (STATE["target"] is not None and not upgrading):
             return False
         saved = {"asset": asset, "round_start": dt_iso(start),
-                 "round_end": dt_iso(end), "target": target, "source_url": url}
+                 "round_end": dt_iso(end), "target": target, "source_url": url, "target_quality": quality}
         path = Path(__file__).resolve().parent / "current_target.json"
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(saved, indent=2) + "\n")
         temp.replace(path)
         ANALYSIS_TOKEN += 1
         token = ANALYSIS_TOKEN
-        STATE.update(target=target, target_quality="AUTO Robinhood browser target",
+        STATE.update(target=target, target_quality=quality,
                      prediction=None, live_recommendation=None, recommendation_minute=None,
                      analysis_status="analyzing", analysis_error=None)
         robinhood_report(f"Recorded {asset} target {target:,.2f} for this round.")
-        journal_round("analyzing", target=target, target_quality="AUTO Robinhood browser target", source_url=url)
+        journal_round("analyzing", target=target, target_quality=quality, source_url=url)
     threading.Thread(target=analyze_target,
-                     args=(target, start, end, token, "AUTO Robinhood browser target"),
+                     args=(target, start, end, token, quality),
                      daemon=True).start()
     return True
 
@@ -509,6 +524,9 @@ def robinhood_form_prediction(asset, start, end):
         return {"direction": prediction["prediction"], "target": STATE["target"],
                 "model_directions": directions, "live_direction": live_direction,
                 "live_snapshot": live_snapshot, "brti_price": brti,
+                "post_buy_chop": post_buy_chop.measure(row.get('purchase') or {}, STATE['underlying_prices'],
+                    current_contract_price_history(start) if ORDER_SETTINGS.get('post_buy_chop_exit', {}).get('enabled') and ORDER_SETTINGS['post_buy_chop_exit']['source'] == 'contract_yes' else [], start, end, now_local(),
+                    ORDER_SETTINGS.get('post_buy_chop_exit', order_settings.POST_BUY_CHOP_DEFAULTS)),
                 "entry_stability": entry_stability.measure(STATE["underlying_prices"], start, end, now_local(), STATE["target"]),
                 "contract_price_history": current_contract_price_history(start),
                 "contract_prices": current_contract_prices(start),
@@ -545,17 +563,36 @@ def record_robinhood_purchase(asset, start, end, purchase):
 
 def _record_robinhood_purchase(asset, start, end, purchase):
     with LOCK:
-        if purchase.get('status') == 'attempted' and (ORDER_SETTINGS.get('require_final_live_agreement') or ORDER_SETTINGS.get('min_model_agreement')):
+        force_attempt = purchase.get('status') == 'attempted' and purchase.get('purchase_rule') == 'force_buy'
+        if force_attempt:
+            snapshot = robinhood_form_prediction(asset, start, end)
+            if (not snapshot or not robinhood_target.force_buy_prediction_matches(snapshot, snapshot)
+                    or purchase.get('direction') != snapshot.get('live_direction')
+                    or purchase.get('target') != snapshot.get('target')):
+                return False
+        price_fallback = False
+        if purchase.get('status') == 'attempted' and purchase.get('purchase_rule') == 'fallback':
+            index = purchase.get('fallback_rule_number')
+            rules = ORDER_SETTINGS.get('fallbacks') or []
+            if isinstance(index, int) and 1 <= index <= len(rules) and rules[index-1].get('entry_mode') == 'price':
+                snapshot = robinhood_target.fallback_prediction(robinhood_form_prediction(asset, start, end), index-1)
+                if (not rules[index-1]['enabled'] or not snapshot
+                        or purchase.get('direction') != robinhood_target.purchase_direction(snapshot)
+                        or purchase.get('target') != snapshot.get('target')
+                        or not robinhood_target.price_fallback_gap_allows(snapshot, rules[index-1], purchase.get('direction'))):
+                    return False
+                price_fallback = True
+        if not force_attempt and not price_fallback and purchase.get('status') == 'attempted' and (ORDER_SETTINGS.get('require_final_live_agreement') or ORDER_SETTINGS.get('min_model_agreement')):
             snapshot = robinhood_form_prediction(asset, start, end)
             if not robinhood_target.entry_consensus_allows(snapshot, purchase.get('direction')):
                 return False
-        if purchase.get('status') == 'attempted':
+        if not force_attempt and purchase.get('status') == 'attempted':
             guard = current_buy_accuracy_guard()
             virtual_attempt = purchase.get('test_mode') is True and robinhood_target.effective_test_mode(
                 {'order_settings': ORDER_SETTINGS, 'buy_accuracy_guard': guard})
-            if not virtual_attempt and not guard['allowed']:
+            if not virtual_attempt and not price_fallback and ORDER_SETTINGS.get('agreement_basis') != 'off' and not guard['allowed']:
                 return False
-        if purchase.get('status') == 'attempted' and not current_buy_choppiness_guard()['allowed']:
+        if not force_attempt and purchase.get('status') == 'attempted' and not current_buy_choppiness_guard()['allowed']:
             return False
         existing = round_history.get(asset,dt_iso(start))
         if not existing:
@@ -575,7 +612,7 @@ def _record_robinhood_purchase(asset, start, end, purchase):
                 return False
             try:
                 stamps = [datetime.fromisoformat(old[key]) for key in ('attempted_at','submitted_at') if old.get(key)]
-                if not stamps or (now_local()-max(stamps)).total_seconds() < 10:
+                if not stamps or (now_local()-max(stamps)).total_seconds() < 5:
                     return False
             except (ValueError, TypeError):
                 return False
@@ -624,6 +661,27 @@ def _record_robinhood_purchase(asset, start, end, purchase):
             round_history.upsert(asset, dt_iso(start), dt_iso(end),
                                  completed_purchases=cycles, purchase=dict(purchase), purchase_removed=False)
             return True
+        if purchase.get('history_close'):
+            closing = purchase['history_close']
+            if (old.get('status') != 'filled' or old.get('target') != purchase.get('target')
+                    or closing.get('contracts') != old.get('contracts')
+                    or closing.get('purchase_token') != (old.get('attempted_at') or old.get('submitted_at'))
+                    or closing.get('confirmed_by') != 'visible_filled_sell_history'):
+                return False
+            previous = old.get('close_order') or {}
+            if previous.get('status') == 'filled':
+                return True
+            try:
+                stamp = datetime.fromisoformat(closing['filled_at'])
+                bought = datetime.fromisoformat(old.get('filled_at') or old.get('submitted_at') or old['attempted_at'])
+                price, fees = float(closing['execution_price_cents']), float(closing['fees_dollars'])
+                if not bought < stamp < end or stamp < start or not 0 <= price <= 100 or not math.isfinite(fees) or fees < 0:
+                    return False
+            except (KeyError, TypeError, ValueError):
+                return False
+            round_history.upsert(asset, dt_iso(start), dt_iso(end), purchase=dict(old,
+                force_close_token=None, close_order=dict(previous, **closing)))
+            return True
         if purchase.get('close_order'):
             if old.get('status') != 'filled' or old.get('target') != purchase.get('target'):
                 return False
@@ -638,6 +696,36 @@ def _record_robinhood_purchase(asset, start, end, purchase):
                 return False
             previous = old.get('close_order') or {}
             if previous.get('status') == 'filled':
+                return True
+            if (closing.get('status') == 'cancelled' and closing.get('reconcile_pending') is True
+                    and closing.get('cancellation_reason') == 'ioc_confirmation_timeout'):
+                if (previous.get('status') not in ('attempted', 'submitted')
+                        or previous.get('time_in_force') != 'ioc'
+                        or closing.get('expected_attempted_at') != previous.get('attempted_at')
+                        or closing.get('expected_submitted_at') != previous.get('submitted_at')):
+                    return False
+                try:
+                    stamps = [datetime.fromisoformat(previous[key]) for key in ('attempted_at', 'submitted_at') if previous.get(key)]
+                    if not stamps or (now_local()-max(stamps)).total_seconds() < 5:
+                        return False
+                except (ValueError, TypeError):
+                    return False
+                round_history.upsert(asset, dt_iso(start), dt_iso(end), purchase=dict(
+                    old, close_order=dict(previous, **closing)))
+                return True
+            if closing.get('status') == 'cancelled':
+                if (previous.get('status') not in ('attempted', 'submitted', 'cancelled')
+                        or previous.get('time_in_force') != 'ioc'
+                        or closing.get('confirmed_by') not in ('visible_cancelled_ioc_receipt', 'verified_holding_after_ioc_timeout')
+                        or closing.get('filled_quantity') != 0
+                        or closing.get('receipt_contracts') != previous.get('contracts')
+                        or closing.get('expected_attempted_at') != previous.get('attempted_at')
+                        or closing.get('expected_submitted_at') != previous.get('submitted_at')):
+                    return False
+                history = list(old.get('cancelled_close_orders') or [])
+                history.append(dict(previous, **closing))
+                round_history.upsert(asset, dt_iso(start), dt_iso(end), purchase=dict(
+                    old, close_order=None, cancelled_close_orders=history))
                 return True
             if closing.get('status') == 'filled' and (
                     closing.get('filled_quantity') != previous.get('contracts')
@@ -842,7 +930,8 @@ def robinhood_worker():
     try:
         robinhood_target.browser_loop(STOP_EVENT, robinhood_snapshot,
                                      accept_robinhood_target, robinhood_report, robinhood_form_prediction, record_robinhood_purchase, record_contract_prices,
-                                     headless=ARGS.browser_headless, record_balance=record_available_balance)
+                                     headless=ARGS.browser_headless, record_balance=record_available_balance,
+                                     provisional_target=previous_round_last_price)
     except Exception as exc:
         robinhood_report(f"Could not open Robinhood browser: {exc}")
 
@@ -1084,8 +1173,12 @@ def api_state():
         manual_close = ({'asset': ARGS.asset, 'round_start': dt_iso(start),
                          'purchase_token': current_purchase.get('attempted_at') or current_purchase.get('submitted_at') or '',
                          'close_token': pending_close.get('attempted_at') or pending_close.get('submitted_at') or ''}
-                        if current_purchase.get('status') == 'filled' and pending_close.get('status') in ('attempted', 'submitted') else None)
+                        if current_purchase.get('status') == 'filled' and pending_close.get('status') in ('attempted', 'submitted')
+                        and end and now_local() < end else None)
         payload = {
+            "post_buy_chop": post_buy_chop.measure(current_purchase, STATE['underlying_prices'],
+                current_contract_price_history(start) if ORDER_SETTINGS.get('post_buy_chop_exit', {}).get('enabled') and ORDER_SETTINGS['post_buy_chop_exit']['source'] == 'contract_yes' else [],
+                start, end, now, ORDER_SETTINGS.get('post_buy_chop_exit', order_settings.POST_BUY_CHOP_DEFAULTS)),
             "manual_close": manual_close,
             "chart_trades": {"round_start": dt_iso(start), "round_end": dt_iso(end),
                             "prediction": current_trade_row.get("prediction") or (p or {}).get("prediction"),
@@ -1470,7 +1563,7 @@ def api_order_settings():
                 data = dict(data, choppiness_buy_guard=dict(data['choppiness_buy_guard'], **additions))
         if isinstance(data, dict):
             with LOCK:
-                data = dict(data, **{key: data.get(key, ORDER_SETTINGS.get(key, order_settings.DEFAULTS[key])) for key in ('require_final_live_agreement', 'min_model_agreement')})
+                data = dict(data, **{key: data.get(key, ORDER_SETTINGS.get(key, order_settings.DEFAULTS[key])) for key in ('require_final_live_agreement', 'min_model_agreement', 'use_previous_round_target', 'post_buy_chop_exit')})
         settings = order_settings.validate(data)
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
@@ -1899,6 +1992,10 @@ button:disabled{opacity:.45;cursor:not-allowed}
 #orderSettingsPanel #fallbackRules{display:grid;gap:12px}
 #orderSettingsPanel #fallbackRules:empty{display:none}
 #orderSettingsPanel .purchase-input-row{width:100%;min-width:0;box-sizing:border-box;flex-wrap:wrap;overflow:visible;gap:8px 12px}
+#orderSettingsPanel>.purchase-input-row>*{min-width:0;max-width:100%;flex-shrink:1;white-space:normal;overflow-wrap:anywhere}
+#orderSettingsPanel>.purchase-input-row>.muted{flex-basis:100%}
+#orderSettingsPanel>.purchase-input-row>.contract-field{flex-wrap:wrap}
+#orderSettingsPanel>.purchase-input-row select{max-width:100%;min-width:0}
 #orderSettingsPanel{--condition-indent:19px}
 #orderSettingsPanel .force-buy-inputs,#orderSettingsPanel .stop-loss-row,#orderSettingsPanel .fallback-exit-row{padding-left:var(--condition-indent)}
 #orderSettingsPanel .force-buy-inputs>.contract-field:first-child,#orderSettingsPanel .stop-loss-row>.contract-field:first-child,#orderSettingsPanel .fallback-exit-row>.contract-field:first-child{margin-left:calc(-1 * var(--condition-indent))}
@@ -2088,7 +2185,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 
     <div class="card span12">
       <details class="order-conditions" id="orderSettingsPanel"><summary>Trade Conditions</summary>
-      <div class="purchase-input-row"><label class="contract-field"><input id="requireFinalLiveInput" type="checkbox" onchange="orderSettingsDirty=true"> Require Final + fresh Live agreement</label><label class="contract-field">Models agreeing ≥ <select id="minModelAgreementInput" onchange="orderSettingsDirty=true"><option value="0">Off</option><option value="1">1 of 4</option><option value="2">2 of 4</option><option value="3">3 of 4</option><option value="4">4 of 4</option></select></label><span class="muted">Applies to Primary, all fallbacks and Force Buy.</span></div>
+      <div class="purchase-input-row"><label class="contract-field"><input id="previousRoundTargetInput" type="checkbox" onchange="orderSettingsDirty=true"> Use previous round's last BTC price when Robinhood target is TBD</label><span class="muted">Estimated target; requires a quote within 10 seconds before the previous round ended. Official target replaces it when available. Turning off applies to future target selection.</span></div>
+      <div class="purchase-input-row"><label class="contract-field"><input id="requireFinalLiveInput" type="checkbox" onchange="orderSettingsDirty=true"> Require Final + fresh Live agreement</label><label class="contract-field">Models agreeing ≥ <select id="minModelAgreementInput" onchange="orderSettingsDirty=true"><option value="0">Off</option><option value="1">1 of 4</option><option value="2">2 of 4</option><option value="3">3 of 4</option><option value="4">4 of 4</option></select></label><span class="muted">Applies to Primary and all fallbacks. Force Buy uses its own conditions only.</span></div>
       <label><input id="testModeInput" type="checkbox" onchange="orderSettingsDirty=true"> Test mode — virtual orders only (estimated fills and fees)</label>
       <div class="muted">When the accuracy pause is enabled and accuracy is below its limit, buys automatically become virtual even with Test mode off. Real buys resume when accuracy recovers.</div>
       <div class="contract-settings">
@@ -2102,12 +2200,12 @@ button:disabled{opacity:.45;cursor:not-allowed}
       <label class="contract-field" for="minPriceInput">Price &gt; ¢ <input id="minPriceInput" type="number" min="0" max="99.99" step="0.01" oninput="orderSettingsDirty=true;updatePrimarySummary()"></label>
       <label class="contract-field" for="maxPriceInput">&lt; ¢ <input id="maxPriceInput" type="number" min="0.01" max="100" step="0.01" oninput="orderSettingsDirty=true;updatePrimarySummary()"></label>
       <label class="contract-field" for="contractsInput">CTs <input id="contractsInput" type="number" min="1" step="1" oninput="orderSettingsDirty=true;updatePrimarySummary()"></label>
-      <label class="contract-field" for="contractTrendChangesInput" title="Number of distinct price changes used to calculate the overall upward trend; N changes require N+1 quotes">Changes <input id="contractTrendChangesInput" type="number" min="1" step="1" value="10" oninput="orderSettingsDirty=true"></label>
+      <label class="contract-field" for="contractTrendChangesInput" title="Number of distinct price changes used to calculate the overall upward trend; N changes require N+1 quotes; 0 disables the trend condition">Changes <input id="contractTrendChangesInput" type="number" min="0" step="1" value="10" oninput="orderSettingsDirty=true"></label>
       <div class="purchase-agreement-side">
         <label for="agreementBasisInput">Agree with</label>
-        <select id="agreementBasisInput" onchange="orderSettingsDirty=true"><option value="final">Final Prediction</option><option value="live">Current Prediction</option><option value="either">Final or Current Prediction</option><option value="both">Final and Current Prediction</option></select>
+        <select id="agreementBasisInput" title="Off: buy only when exactly one side is within Price limits; ignores prediction, model agreement and Live strength." onchange="orderSettingsDirty=true"><option value="off">Off</option><option value="final">Final Prediction</option><option value="live">Current Prediction</option><option value="either">Final or Current Prediction</option><option value="both">Final and Current Prediction</option></select>
         </div>
-      <label class="contract-field" for="minLiveStrengthInput">Strength ≥ <select id="minLiveStrengthInput" onchange="orderSettingsDirty=true"><option>EXTREMELY WEAK</option><option>VERY WEAK</option><option>WEAK</option><option selected>MODERATE</option><option>STRONG</option></select></label>
+      <label class="contract-field" for="minLiveStrengthInput">Strength ≥ <select id="minLiveStrengthInput" onchange="orderSettingsDirty=true"><option value="off">Off</option><option>EXTREMELY WEAK</option><option>VERY WEAK</option><option>WEAK</option><option selected>MODERATE</option><option>STRONG</option></select></label>
       <div class="purchase-model-options">
         <span>With Models :</span>
         <label><input type="checkbox" name="requiredModel" value="Pattern" checked onchange="orderSettingsDirty=true"> Pattern</label>
@@ -2145,7 +2243,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
       </div>
       <div class="purchase-input-row"><label class="contract-field"><input id="allowMultiBuyInput" type="checkbox" style="width:auto" onchange="orderSettingsDirty=true">Allow multiple buys in the same round after full close</label></div>
       <div class="purchase-input-row fallback-inputs force-buy-inputs">
-        <label class="contract-field"><input id="forceBuyEnabled" type="checkbox" onchange="orderSettingsDirty=true">Force Buy</label>
+        <label class="contract-field"><input id="forceBuyEnabled" type="checkbox" title="Uses only the Force Buy conditions below and the fresh Live direction. Automatic entry filters do not apply." onchange="orderSettingsDirty=true">Force Buy</label>
         <label class="contract-field">Min From<input id="forceBuyMinuteFromInput" type="number" min="0" max="15" step=".01" value="0" oninput="orderSettingsDirty=true"></label>
         <label class="contract-field">To<input id="forceBuyMinuteToInput" type="number" min="0" max="15" step=".01" value="15" oninput="orderSettingsDirty=true"></label>
         <label class="contract-field">BRTI Δ &gt; $<input id="forceBuyBrtiDeltaInput" type="number" placeholder="Off" title="Blank disables the directional BRTI gap condition" step=".01" value="" oninput="orderSettingsDirty=true"></label>
@@ -2161,6 +2259,14 @@ button:disabled{opacity:.45;cursor:not-allowed}
           <label class="contract-field">Min From <input id="forceCloseMinuteFromInput" type="number" min="0" max="15" step=".1" value="0" oninput="orderSettingsDirty=true"></label>
           <label class="contract-field">To <input id="forceCloseMinuteToInput" type="number" min="0" max="15" step=".1" value="15" oninput="orderSettingsDirty=true"></label>
           <label class="contract-field">Time in force <select id="forceCloseTimeInForceInput" onchange="orderSettingsDirty=true"><option value="ioc">Immediate or cancel (IOC)</option><option value="good_till_date">Good till date</option></select></label>
+        </div>
+        <div class="purchase-input-row force-buy-inputs" title="Counts observed crossings after this purchase was filled. Applies to all positions, including Force Buy. Touches do not count; gaps over 30 seconds do not imply a crossing. Once the count is reached, exit at the configured net profit per contract.">
+          <label class="contract-field"><input id="postBuyChopEnabled" type="checkbox" onchange="orderSettingsDirty=true">Exit after post-buy crossings</label>
+          <label class="contract-field">Source <select id="postBuyChopSource" onchange="orderSettingsDirty=true"><option value="bitcoin">BTC crosses target</option><option value="contract_yes">Yes crosses 50¢</option></select></label>
+          <label class="contract-field">Crossings ≥ <input id="postBuyChopCount" type="number" min="1" max="1000" step="1" value="3" oninput="orderSettingsDirty=true"></label>
+          <label class="contract-field">Net profit ≥ ¢/CT <input id="postBuyChopProfit" type="number" min="0" max="100" step=".01" value="10" oninput="orderSettingsDirty=true"></label>
+          <label class="contract-field">Time in force <select id="postBuyChopTif" onchange="orderSettingsDirty=true"><option value="ioc">Immediate or cancel (IOC)</option><option value="good_till_date">Good till date</option></select></label>
+          <span id="postBuyChopStatus" class="muted"></span>
         </div>
         <div class="order-save-row"><button id="saveOrderSettingsBtn" onclick="saveOrderSettings()">Save</button></div><span id="orderSettingsStatus" class="muted" role="status"></span>
       </div>
@@ -2294,13 +2400,19 @@ function readTradeExits(row){
 }
 function readFallbackRules(){
   return Array.from(document.querySelectorAll('#fallbackRules .fallback-rule'),row=>{
-    const rule={enabled:row.querySelector('[data-field="enabled"]').checked};
+    const rule={enabled:row.querySelector('[data-field="enabled"]').checked,entry_mode:row.dataset.entryMode||'live'};
+    if(row.dataset.ruleName)rule.name=row.dataset.ruleName;
     for(const [key] of fallbackFields){
-      const value=row.querySelector(`[data-field="${key}"]`).value;
+      const input=row.querySelector(`[data-field="${key}"]`);
+      if(!input){rule[key]=null;continue;}
+      const value=input.value;
       rule[key]=key==='min_distance_dollars'&&value.trim()===''?null:Number(value);
     }
     rule.contract_trend_changes=Number(row.querySelector('[data-field="contract_trend_changes"]').value);
     rule.min_live_strength=row.querySelector('[data-field="min_live_strength"]').value;
+    const buyTif=row.querySelector('[data-field="time_in_force"]')?.value;
+    if(buyTif)rule.time_in_force=buyTif;
+    rule.queue_gtd_buy=!!row.querySelector('[data-field="queue_gtd_buy"]')?.checked;
     Object.assign(rule,readTradeExits(row));
     Object.defineProperty(rule,'_collapsed',{value:!row.querySelector('.fallback-details').open});
     rule.required_models=Array.from(row.querySelectorAll('[data-model]:checked'),input=>input.dataset.model);
@@ -2327,9 +2439,9 @@ function updatePrimarySummary(){
 }
 function updateFallbackSummary(input){
   const row=input.closest('.fallback-rule'),rule={};
-  for(const [key] of fallbackFields)rule[key]=row.querySelector(`[data-field="${key}"]`).value;
+  for(const [key] of fallbackFields)rule[key]=row.querySelector(`[data-field="${key}"]`)?.value;
   Object.assign(rule,readTradeExits(row));
-  row.querySelector('.fallback-header-text').innerHTML=renderTradeHeader(row.dataset.tradeName,rule);
+  row.querySelector('.fallback-header-text').innerHTML=renderTradeHeader(escapeHistory(row.dataset.tradeName),rule);
 }
 function updateTradeSummary(input){
   if(input.closest('.fallback-rule'))updateFallbackSummary(input);
@@ -2340,20 +2452,33 @@ function renderFallbackRules(rules){
   rules=rules.filter(Boolean);
   const addButton='<button class="secondary" type="button" aria-label="Add fallback" title="Add fallback" onclick="addFallbackRule()">+</button>';
   document.getElementById('fallbackRules').innerHTML=rules.map((rule,index)=>`
-    <div class="fallback-rule" data-trade-name="FB${index+1}"><details class="fallback-details" ${(rule._collapsed??collapsed[index]??true)?'':'open'}><summary><input data-field="enabled" type="checkbox" aria-label="Enable fallback ${index+1}" ${rule.enabled?'checked':''} onclick="event.stopPropagation()" onchange="orderSettingsDirty=true"><span class="fallback-header-text">${renderTradeHeader("FB"+(index+1),rule)}</span></summary><div class="fallback-content"><div class="purchase-input-row fallback-inputs">
+    <div class="fallback-rule" data-trade-name="${escapeHistory(rule.name||`FB${index+1}`)}" data-rule-name="${escapeHistory(rule.name||'')}" data-entry-mode="${rule.entry_mode||'live'}"><details class="fallback-details" ${(rule._collapsed??collapsed[index]??true)?'':'open'}><summary><input data-field="enabled" type="checkbox" aria-label="Enable fallback ${index+1}" ${rule.enabled?'checked':''} onclick="event.stopPropagation()" onchange="orderSettingsDirty=true"><span class="fallback-header-text">${renderTradeHeader(escapeHistory(rule.name||("FB"+(index+1))),rule)}</span></summary><div class="fallback-content"><div class="purchase-input-row fallback-inputs">
       ${fallbackFields.map(([key,label])=>`<label class="contract-field">${label}<input data-field="${key}" type="number" ${key==='min_distance_dollars'?'':'min="0"'} step="${key==='contracts'?'1':'.01'}" value="${key==='min_distance_dollars'&&rule[key]===null?'':Number(rule[key])}" ${key==='min_distance_dollars'?'placeholder="Off" title="Leave blank to disable the BRTI distance condition"':''} oninput="orderSettingsDirty=true;updateFallbackSummary(this)"></label>`).join('')}
-      <label class="contract-field">Changes <input data-field="contract_trend_changes" type="number" min="1" step="1" value="${rule.contract_trend_changes??document.getElementById('contractTrendChangesInput').value}" oninput="orderSettingsDirty=true"></label>
-      <label class="contract-field">Strength ≥ <select data-field="min_live_strength" onchange="orderSettingsDirty=true">${['EXTREMELY WEAK','VERY WEAK','WEAK','MODERATE','STRONG'].map(value=>`<option ${(rule.min_live_strength??document.getElementById('minLiveStrengthInput').value)===value?'selected':''}>${value}</option>`).join('')}</select></label>
+      <label class="contract-field">Buy Time in force <select data-field="time_in_force" onchange="orderSettingsDirty=true"><option value="" ${!rule.time_in_force?'selected':''}>Use shared setting</option><option value="ioc" ${rule.time_in_force==='ioc'?'selected':''}>Immediate or cancel (IOC)</option><option value="good_till_date" ${rule.time_in_force==='good_till_date'?'selected':''}>Good till date</option></select></label>
+      <div style="${rule.entry_mode==='price'?'display:none':'display:contents'}"><label class="contract-field" title="With GTD, submit inside the purchase window at the largest whole-cent limit below the maximum, even when the market price is outside the range. Other entry conditions still apply."><input data-field="queue_gtd_buy" type="checkbox" ${rule.queue_gtd_buy?'checked':''} onchange="orderSettingsDirty=true">Queue GTD limit at window start</label><label class="contract-field">Changes <input data-field="contract_trend_changes" type="number" min="0" step="1" value="${rule.contract_trend_changes??document.getElementById('contractTrendChangesInput').value}" oninput="orderSettingsDirty=true"></label>
+      <label class="contract-field">Strength ≥ <select data-field="min_live_strength" onchange="orderSettingsDirty=true">${['off','EXTREMELY WEAK','VERY WEAK','WEAK','MODERATE','STRONG'].map(value=>`<option value="${value}" ${(rule.min_live_strength??document.getElementById('minLiveStrengthInput').value)===value?'selected':''}>${value==='off'?'Off':value}</option>`).join('')}</select></label>
       <div class="fallback-models" role="group" aria-label="Fallback ${index+1} model agreement filters">
         <span>With Models :</span>
         ${['Pattern','Recent','Bootstrap','Trend'].map(name=>`<label class="contract-field"><input type="checkbox" data-model="${name}" ${(rule.required_models||[]).includes(name)?'checked':''} onchange="orderSettingsDirty=true">${name}</label>`).join('')}
       </div>
-    </div>${renderFallbackExit("close_conditions",rule.close_conditions)}${renderFallbackExit("stop_loss",rule.stop_loss)}</div></details><div class="fallback-actions">
+    </div></div>${renderFallbackExit("close_conditions",rule.close_conditions)}${renderFallbackExit("stop_loss",rule.stop_loss)}</div></details><div class="fallback-actions">
       <button class="secondary" type="button" onclick="moveFallbackRule(${index},-1)" ${index===0?'disabled':''}>↑</button>
       <button class="secondary" type="button" onclick="moveFallbackRule(${index},1)" ${index===rules.length-1?'disabled':''}>↓</button>
       <button class="secondary" type="button" aria-label="Remove fallback" title="Remove fallback" onclick="removeFallbackRule(${index})">X</button>
       ${index===rules.length-1?addButton:''}
     </div></div>`).join('')||('<div class="purchase-input-row">'+addButton+'</div>');
+  document.getElementById('fallbackRules').insertAdjacentHTML('beforeend','<div class="purchase-input-row"><button class="secondary" type="button" onclick="addReversePredictRule()">+ RP</button></div>');
+}
+function addReversePredictRule(){
+  const rules=readFallbackRules();
+  rules.push({name:'RP',entry_mode:'price',enabled:false,minute_from:0,minute_to:8,
+    min_distance_dollars:null,min_price_cents:0,max_price_cents:35,contracts:1,
+    required_models:[],contract_trend_changes:0,min_live_strength:'off',
+    close_conditions:{enabled:true,profit_per_ct_cents:15,ct_price_above_cents:0,
+      max_brti_delta_dollars:null,minute_from:0,minute_to:15,time_in_force:'ioc'},
+    stop_loss:{enabled:false,drop_cents:20,max_price_cents:100,max_brti_delta_dollars:null,
+      minute_from:0,minute_to:15,time_in_force:'ioc'}});
+  renderFallbackRules(rules);orderSettingsDirty=true;
 }
 function addFallbackRule(){
   const rules=readFallbackRules();
@@ -2383,7 +2508,7 @@ async function saveOrderSettings(){
   if(!Number.isFinite(entry_stability.seconds)||entry_stability.seconds<=0||entry_stability.seconds>900){status.textContent='Entry stability seconds must be greater than 0 and at most 900.';return;}
   const min_live_strength=document.getElementById("minLiveStrengthInput").value;
   const contract_trend_changes=Number(document.getElementById('contractTrendChangesInput').value);
-  if(!Number.isSafeInteger(contract_trend_changes)||contract_trend_changes<1){status.textContent='Changes must be a positive whole number.';return;}
+  if(!Number.isSafeInteger(contract_trend_changes)||contract_trend_changes<0){status.textContent='Changes must be a non-negative whole number.';return;}
   if(!Number.isFinite(min_price_cents)||min_price_cents<0||min_price_cents>=max_price_cents||!Number.isFinite(max_price_cents)||max_price_cents<=0||max_price_cents>100||!Number.isSafeInteger(contracts)||contracts<1){
     status.textContent="Enter a minimum price of 0 or more, a maximum above it and up to 100 cents, and a positive whole number of contracts.";
     return;
@@ -2410,7 +2535,7 @@ async function saveOrderSettings(){
   const force_close={enabled:document.getElementById('forceCloseEnabled').checked,min_price_cents:Number(document.getElementById('forceCloseMinPriceInput').value),max_brti_delta_dollars:document.getElementById('forceCloseBrtiDeltaInput').value.trim()===''?null:Number(document.getElementById('forceCloseBrtiDeltaInput').value),minute_from:Number(document.getElementById('forceCloseMinuteFromInput').value),minute_to:Number(document.getElementById('forceCloseMinuteToInput').value),time_in_force:document.getElementById('forceCloseTimeInForceInput').value};
   button.disabled=true;
   try{
-    const response=await fetch("/api/order-settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({require_final_live_agreement:document.getElementById('requireFinalLiveInput').checked,min_model_agreement:Number(document.getElementById('minModelAgreementInput').value),entry_stability,test_mode,choppiness_buy_guard,accuracy_buy_guard,primary_enabled,min_live_strength,stop_loss,force_close,force_buy,contract_trend_changes,time_in_force,allow_multi_buy,close_conditions,fallbacks,purchase_minute_from,purchase_minute_to,min_price_cents,max_price_cents,contracts,required_models,agreement_basis})});
+    const response=await fetch("/api/order-settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({post_buy_chop_exit:{enabled:document.getElementById('postBuyChopEnabled').checked,source:document.getElementById('postBuyChopSource').value,crossings:Number(document.getElementById('postBuyChopCount').value),profit_per_ct_cents:Number(document.getElementById('postBuyChopProfit').value),time_in_force:document.getElementById('postBuyChopTif').value},use_previous_round_target:document.getElementById('previousRoundTargetInput').checked,require_final_live_agreement:document.getElementById('requireFinalLiveInput').checked,min_model_agreement:Number(document.getElementById('minModelAgreementInput').value),entry_stability,test_mode,choppiness_buy_guard,accuracy_buy_guard,primary_enabled,min_live_strength,stop_loss,force_close,force_buy,contract_trend_changes,time_in_force,allow_multi_buy,close_conditions,fallbacks,purchase_minute_from,purchase_minute_to,min_price_cents,max_price_cents,contracts,required_models,agreement_basis})});
     const data=await response.json();
     if(!response.ok||!data.ok) throw new Error(data.error||"Could not save settings");
     orderSettingsDirty=false;
@@ -2576,6 +2701,13 @@ function syncOrderSettings(s){
     document.getElementById("minLiveStrengthInput").value=s.order_settings.min_live_strength||"MODERATE";
     document.getElementById("contractTrendChangesInput").value=s.order_settings.contract_trend_changes??10;
     document.getElementById("agreementBasisInput").value=s.order_settings.agreement_basis||"either";
+    const postExit=s.order_settings.post_buy_chop_exit||{enabled:false,source:'bitcoin',crossings:3,profit_per_ct_cents:10,time_in_force:'ioc'};
+    document.getElementById('postBuyChopEnabled').checked=postExit.enabled;
+    document.getElementById('postBuyChopSource').value=postExit.source;
+    document.getElementById('postBuyChopCount').value=postExit.crossings;
+    document.getElementById('postBuyChopProfit').value=postExit.profit_per_ct_cents;
+    document.getElementById('postBuyChopTif').value=postExit.time_in_force;
+    document.getElementById("previousRoundTargetInput").checked=!!s.order_settings.use_previous_round_target;
     document.getElementById("requireFinalLiveInput").checked=!!s.order_settings.require_final_live_agreement;
     document.getElementById("minModelAgreementInput").value=String(s.order_settings.min_model_agreement??0);
     const required=s.order_settings.required_models||["Pattern","Recent","Bootstrap","Trend"];
@@ -2674,6 +2806,8 @@ function render(s){
   document.getElementById("balanceDetail").textContent=`${balance.counted_purchases||0} settled purchases · ${balance.pending_or_missing||0} pending / missing data · all rounds · estimated fee 1.94¢ / CT on buy; 1.94¢ on filled sell; settlement: $1 winner / $0 loser, no sell fee`;
   const asset=s.asset||"BTC";
   document.getElementById("assetTitle").textContent=asset;
+  const postChop=s.post_buy_chop;
+  document.getElementById('postBuyChopStatus').textContent=s.order_settings?.post_buy_chop_exit?.enabled?`${postChop?.count||0} / ${postChop?.required||3} crossings since fill · ${postChop?.armed?'Armed: waiting for net profit':'Waiting for crossings'}`:'';
   const stability=s.entry_stability;
   document.getElementById('entryStabilityStatus').textContent=s.order_settings?.entry_stability?.enabled
     ?`Observed: ${stability?.direction||'waiting for fresh BTC quotes'} · ${(stability?.seconds||0).toFixed(1)} / ${s.order_settings.entry_stability.seconds}s`:'';
@@ -3191,7 +3325,7 @@ function purchaseConditionsCell(purchase){
   if(!purchase) return '';
   const c=purchase.conditions;
   if(!c) return '<span class="round-prob">No Conditions</span>';
-  const sources={final:'Final Prediction',live:'Current Prediction',either:'Final or Current Prediction',both:'Final and Current Prediction'};
+  const sources={off:'Off',final:'Final Prediction',live:'Current Prediction',either:'Final or Current Prediction',both:'Final and Current Prediction'};
   const models=Array.isArray(c.required_models)&&c.required_models.length?c.required_models.join(', '):'None';
   const rule=c.rule==='force_buy'?`<div>Force Buy · BRTI distance: ${c.force_buy?.min_distance_dollars==null?'Off':`&gt; $${escapeHistory(c.force_buy.min_distance_dollars)}`}</div>`:c.rule==='fallback'?`<div>Fallback ${escapeHistory(c.fallback_rule_number||1)} · ${c.fallback?.min_distance_dollars===null?'BRTI distance: Off':`BRTI distance &gt; $${escapeHistory(c.fallback?.min_distance_dollars)}`}</div>`:'';
   const stability=c.entry_stability?.enabled?`<div>BTC on buy side of target ≥ ${escapeHistory(c.entry_stability.seconds)} seconds</div>`:'';
@@ -3224,7 +3358,8 @@ function purchaseHistoryCell(row,archived=false){
   if(purchase&&purchase.status==='filled'){
     return '<span class="round-tag green">Filled</span>'+remove;
   }
-  const status=purchase?(purchase.status==='cancelled'?'Cancelled in app':purchase.status==='attempted'?'Attempted · unconfirmed':'Unconfirmed'):row.purchase_removed?'Removed':'';
+  const pendingGtd=purchase?.status==='submitted'&&purchase.conditions?.time_in_force==='good_till_date';
+  const status=pendingGtd?(purchase.submission_confirmed_by?'Pending · GTD':'GTD · acceptance unverified'):purchase?(purchase.status==='cancelled'?'Cancelled in app':purchase.status==='attempted'?'Attempted · unconfirmed':'Unconfirmed'):row.purchase_removed?'Removed':'';
   return `${status?`<span class="round-tag muted">${status}</span>${remove}<br>`:''}<button class="secondary confirm-filled" data-asset="${escapeHistory(row.asset)}" data-round="${escapeHistory(row.round_start)}">Mark filled</button>`;
 }
 function purchaseProfitCell(row){
@@ -3247,9 +3382,12 @@ function purchaseDirectionLabel(direction,minute=null){
   return `<span class="round-prob purchase-direction" style="color:${color};white-space:nowrap;font-weight:600">${arrow}Buy: ${label}${minute!==null?` <span title="Purchase minute after round start" style="color:var(--text);font-weight:400">· ${minute}</span>`:''}</span>`;
 }
 
+function roundHasEnded(row){
+  return row.status==='settled'||(Number.isFinite(Date.parse(row.round_end))&&Date.parse(row.round_end)<=Date.now());
+}
 function manualCloseButton(row,archived){
   const p=row.purchase,c=p?.close_order;
-  if(archived||p?.status!=='filled'||!['attempted','submitted'].includes(c?.status))return '';
+  if(archived||roundHasEnded(row)||p?.status!=='filled'||!['attempted','submitted'].includes(c?.status))return '';
   return `<button type="button" class="secondary confirm-closed" data-asset="${escapeHistory(row.asset)}" data-round="${escapeHistory(row.round_start)}" data-token="${escapeHistory(p.attempted_at||p.submitted_at||'')}" data-close-token="${escapeHistory(c.attempted_at||c.submitted_at||'')}">Confirm closed</button>`;
 }
 document.addEventListener('click',async event=>{
@@ -3280,6 +3418,7 @@ function closingBtcDifference(row,purchase){
   if((row.asset||'BTC')!=='BTC') return null;
   const closing=purchase.close_order;
   const target=purchase.target??row.target;
+  if(closing?.status!=='filled'&&roundHasEnded(row))return row.status==='settled'&&Number.isFinite(row.settlement)&&Number.isFinite(target)?row.settlement-target:null;
   if(!closing) return row.status==='settled'&&Number.isFinite(row.settlement)&&Number.isFinite(target)?row.settlement-target:null;
   if(Number.isFinite(closing.btc_target_diff_dollars)) return closing.btc_target_diff_dollars;
   if(!Number.isFinite(target)) return null;
@@ -3300,10 +3439,11 @@ function purchaseExecutionDetails(row,archived=false){
   if(!purchase) return '';
   const edit=archived?'':` <button class="secondary edit-purchase-price" aria-label="Edit CT price" title="Edit recorded CT price in cents" data-asset="${escapeHistory(row.asset)}" data-round="${escapeHistory(row.round_start)}" data-price="${escapeHistory(purchase.execution_price_cents??purchase.limit_price_cents??'')}">✎</button>`;
   const closing=purchase.close_order;
-  const closeStatus=closing?.status==='filled'||closing?.status==='submitted'?'Closed':'Close unconfirmed';
+  const settledAtEnd=closing?.status!=='filled'&&roundHasEnded(row);
+  const closeStatus=closing?.status==='filled'?'Closed':closing?.status==='cancelled'?'Close cancelled · verifying holding':closing?.status==='submitted'?'Close pending':'Close unconfirmed';
   const closeReasons={stop_loss:'Stop loss',close_conditions:'Early Profit',force_close:'Force Close',force_stop:'Force Close'};
   const closeReason=closeReasons[closing?.reason]?` : ${closeReasons[closing.reason]}`:'';
-  const closeInfo=closing?`<span>${closeStatus}${closeReason} · ${tradeMinute(closing.filled_at||closing.submitted_at||closing.attempted_at,row.round_start)}</span><span>limit: ${escapeHistory(closing.limit_price_cents??'—')}¢</span>${closing.execution_price_cents!=null?`<span>Close price: ${escapeHistory(closing.execution_price_cents)}¢</span>`:''}`:row.status==='settled'?`<span>Closed : Settlement · ${tradeMinute(row.round_end,row.round_start)}</span>`:'';
+  const closeInfo=settledAtEnd?`<span>${row.status==='settled'?'Closed : Settlement':'Round ended · awaiting settlement'} · ${tradeMinute(row.round_end,row.round_start)}</span>`:closing?`<span>${closeStatus}${closeReason} · ${tradeMinute(closing.filled_at||closing.submitted_at||closing.attempted_at,row.round_start)}</span><span>limit: ${escapeHistory(closing.limit_price_cents??'—')}¢</span>${closing.execution_price_cents!=null?`<span>Close price: ${escapeHistory(closing.execution_price_cents)}¢</span>`:''}`:row.status==='settled'?`<span>Closed : Settlement · ${tradeMinute(row.round_end,row.round_start)}</span>`:'';
   const closeDelta=closingBtcDifference(row,purchase);
   const closeBtcDiff=closing||row.status==='settled'?`<span title="BTC price minus target at close submission, or settlement price minus target">Close BTC Δ: ${Number.isFinite(closeDelta)?`${closeDelta>=0?'+':'−'}${fmtMoney(Math.abs(closeDelta))}`:'—'}</span>`:'';
   const canForce=!archived&&row.is_current&&purchase.status==='filled'&&!closing;
@@ -3312,7 +3452,7 @@ function purchaseExecutionDetails(row,archived=false){
   const price=purchase.execution_price_cents??purchase.limit_price_cents;
   const delta=purchase.btc_target_diff_dollars;
   const btcDiff=`<span title="BTC price minus target at buy submission">Open BTC Δ: ${Number.isFinite(delta)?`${delta>=0?'+':'−'}${fmtMoney(Math.abs(delta))}`:'—'}</span>`;
-  return `<div class="purchase-detail-fields closed-trade-execution"><span>${purchase.test_mode?"V · ":""}CTs: ${escapeHistory(purchase.contracts??'—')}</span>${purchaseDirectionLabel(purchase.direction,purchaseMinuteCell(row,true))}<span>price: ${escapeHistory(price??'—')}¢${edit}</span>${btcDiff}${closeInfo}${closeBtcDiff}${manualCloseButton(row,archived)}${closeOverrides}${forceButton}</div>`;
+  return `<div class="purchase-detail-fields closed-trade-execution"><span>${purchase.test_mode?"V · ":""}CTs: ${escapeHistory(purchase.contracts??'—')}</span>${purchaseDirectionLabel(purchase.direction,purchaseMinuteCell(row,true))}<span>${purchase.status==='filled'?'price':'limit'}: ${escapeHistory(price??'—')}¢${edit}</span>${btcDiff}${closeInfo}${closeBtcDiff}${manualCloseButton(row,archived)}${closeOverrides}${forceButton}</div>`;
 }
 function tradeMinute(value,start){
   const minute=(Date.parse(value)-Date.parse(start))/60000;

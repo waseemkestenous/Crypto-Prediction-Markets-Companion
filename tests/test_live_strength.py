@@ -26,6 +26,21 @@ class LiveStrengthTests(unittest.TestCase):
         self.assertFalse(rh.prepare_contract_form(page,'BTC',now-timedelta(minutes=1),now+timedelta(minutes=14),lambda *args:p,Mock()))
         self.assertEqual(page.mock_calls,[])
 
+    def test_off_ignores_missing_or_invalid_confidence_and_persists(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        for snapshot in (None, {}, {'confidence': .5}, {'confidence': float('nan')}):
+            self.assertTrue(rh.live_strength_matches({'order_settings': {'min_live_strength': 'off'},
+                                                     'live_snapshot': snapshot}))
+        config = settings.validate(dict(settings.DEFAULTS, min_live_strength='off',
+                    fallbacks=[dict(settings.FALLBACK_DEFAULTS, min_live_strength='off')]))
+        with tempfile.TemporaryDirectory() as folder, patch.object(settings, 'PATH', Path(folder)/'settings.json'):
+            settings.save(config)
+            loaded = settings.load()
+            self.assertEqual(loaded['min_live_strength'], 'off')
+            self.assertEqual(loaded['fallbacks'][0]['min_live_strength'], 'off')
+
     def test_validates_and_defaults(self):
         self.assertEqual(settings.validate(settings.DEFAULTS)['min_live_strength'],'MODERATE')
         with self.assertRaises(ValueError):

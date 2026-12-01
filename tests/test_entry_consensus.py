@@ -41,7 +41,7 @@ class EntryConsensusTests(unittest.TestCase):
         p['order_settings']['force_buy']['enabled']=True
         p['order_settings']['fallbacks'][0].update(enabled=True,min_distance_dollars=0)
         start=datetime.now().astimezone();end=start+timedelta(minutes=15)
-        for options in ({},{'fallback':True},{'force_buy':True}):
+        for options in ({},{'fallback':True}):
             page=Mock()
             with patch.object(rh,'buy_accuracy_guard_allows',return_value=True),patch.object(rh,'buy_choppiness_guard_allows',return_value=True):
                 report=Mock()

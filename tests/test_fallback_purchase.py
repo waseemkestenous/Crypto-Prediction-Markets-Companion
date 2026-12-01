@@ -18,6 +18,10 @@ class FallbackTests(unittest.TestCase):
         qty.or_.return_value=qty
         qty.count.return_value=1
         page.get_by_role.side_effect=lambda role,**args:buyin if role=='combobox' else qty if 'Contracts' in str(args.get('name')) else limit if role=='textbox' else done if args.get('name')=='Done' else Mock()
+        button=Mock()
+        button.count.return_value=1
+        original_roles=page.get_by_role.side_effect
+        page.get_by_role.side_effect=lambda role,**args: button if args.get('name') in ('Buy Yes','Buy No') else original_roles(role,**args)
         record=Mock(return_value=True)
         with patch.object(rh,'read_event_target',return_value=83000), patch.object(rh,'review_buy_details',return_value=True), patch.object(rh,'select_time_in_force'), patch.object(rh,'parse_contract_prices',return_value=p['contract_prices']):
             result=rh.prepare_contract_form(page,'BTC',start,end,lambda *args:p,Mock(),record,fallback=True)
@@ -39,7 +43,7 @@ class FallbackTests(unittest.TestCase):
         migrated = settings.validate(dict(settings.DEFAULTS, contract_trend_changes=4, min_live_strength='WEAK'))
         self.assertEqual(migrated['fallbacks'][0]['contract_trend_changes'], 4)
         self.assertEqual(migrated['fallbacks'][0]['min_live_strength'], 'WEAK')
-        for value in (0, 1.5, True, None, float('inf')):
+        for value in (-1, 1.5, True, None, float('inf')):
             with self.assertRaises(ValueError):
                 settings.validate(dict(settings.DEFAULTS, fallbacks=[{'contract_trend_changes':value}]))
         with self.assertRaises(ValueError):
