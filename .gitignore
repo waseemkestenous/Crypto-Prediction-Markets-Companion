@@ -19,3 +19,19 @@ order_settings.tmp
 /backups/
 
 /order_status.sqlite3*
+
+# Generated research snapshots
+/research_data/entry_quality_v1/
+
+# Generated diagnostics, exports, and analysis results
+/outputs/
+/reports/*.json
+
+# Python caches
+*.pyc
+.pytest_cache/
+
+# Local environment secrets
+.env
+.env.*
+!.env.example
